@@ -637,6 +637,63 @@ def scan(
     else:
         console.print("[dim]No technology signatures matched.[/]")
 
+    # ── Backend Persistence & Database Assessment ─────────────────────────────
+    infra = getattr(report, "infrastructure_summary", {}) or {}
+    if infra:
+        t = Table(title="Backend Persistence & Database Assessment", border_style="cyan")
+        t.add_column("Property", style="bold cyan")
+        t.add_column("Details")
+        t.add_row("Persistence Status", str(infra.get("persistence_status", "none_detected")).upper())
+        obs_dbs = [d.get("engine", "") for d in infra.get("observed_databases", []) if d.get("engine")]
+        inf_dbs = infra.get("inferred_databases", [])
+        if obs_dbs:
+            t.add_row("Observed DB Signals", ", ".join(obs_dbs))
+        if inf_dbs:
+            t.add_row("Candidate DB Ecosystems", "; ".join(inf_dbs))
+        if infra.get("persistence_drivers"):
+            t.add_row("Persistence Drivers", "\n".join(infra["persistence_drivers"][:8]))
+        if infra.get("enumeration_guidance"):
+            t.add_row("Enumeration Guidance", infra["enumeration_guidance"])
+        console.print(t)
+
+    # ── Session & Cookie Posture ──────────────────────────────────────────────
+    cookies = getattr(report, "session_cookies", []) or []
+    if cookies:
+        t = Table(title="Observed Cookies & Session Posture", border_style="yellow")
+        t.add_column("Cookie", style="bold")
+        t.add_column("Session?")
+        t.add_column("Flags")
+        t.add_column("Notes")
+        for c in cookies:
+            flags = f"HttpOnly={c.get('http_only')} Secure={c.get('secure')} SameSite={c.get('same_site')}"
+            t.add_row(
+                c.get("name", ""),
+                "YES" if c.get("is_session_cookie") else "no",
+                flags,
+                "; ".join(c.get("notes", []))[:80],
+            )
+        console.print(t)
+
+    # ── Endpoints Requiring Further Inspection ────────────────────────────────
+    insp_eps = getattr(report, "inspection_endpoints", []) or []
+    if insp_eps:
+        t = Table(title="Endpoints Requiring Further Inspection", border_style="bright_yellow")
+        t.add_column("URL", style="bold")
+        t.add_column("Method")
+        t.add_column("Category")
+        t.add_column("Inputs / Params")
+        t.add_column("Enumerate")
+        for ep in insp_eps:
+            fields = [f"{i['name']}:{i['type']}" for i in (ep.inputs or [])] + (ep.query_params or [])
+            t.add_row(
+                ep.url[:55],
+                ep.method,
+                ep.category,
+                ", ".join(fields)[:40] or "—",
+                "; ".join(ep.enumeration_focus or [])[:60],
+            )
+        console.print(t)
+
     # ── Upload endpoints ──────────────────────────────────────────────────────
     if report.upload_endpoints:
         t = Table(title="Upload Endpoints Discovered", border_style="bright_yellow")

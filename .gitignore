@@ -60,6 +60,10 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
+# Wordlists (SecLists)
+SecLists-master/
+SecLists-Master/
+
 # PolyMorph outputs, test files, and probe artifacts
 out/
 output/

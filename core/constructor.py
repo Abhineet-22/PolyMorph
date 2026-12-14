@@ -106,6 +106,28 @@ class Constructor:
         except OSError as exc:
             return cls._error(fmt_a, fmt_b, f"Cannot read {file_b}: {exc}")
 
+        return cls.build_bytes(
+            data_a=data_a,
+            data_b=data_b,
+            fmt_a=fmt_a,
+            fmt_b=fmt_b,
+            force_strategy=force_strategy,
+            skip_validation=skip_validation,
+        )
+
+    @classmethod
+    def build_bytes(
+        cls,
+        data_a: bytes,
+        data_b: bytes,
+        fmt_a: str,
+        fmt_b: str,
+        force_strategy: str | None = None,
+        skip_validation: bool = False,
+    ) -> PolyglotResult:
+        """
+        Build a polyglot directly from in-memory host and payload bytes.
+        """
         # ── Select strategy ───────────────────────────────────────────
         try:
             strategy, chosen_enum, spec_a, spec_b = CombinationEngine.select(
