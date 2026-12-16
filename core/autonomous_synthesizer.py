@@ -11,6 +11,7 @@ synthesized deterministically in memory and driven safely from user prompts.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 import zipfile
@@ -77,30 +78,76 @@ def sanitize_entry_name(name: str, default: str = "polymorph_verify.txt") -> str
     return cleaned[:64]
 
 
-def _pillow_image_bytes(pil_format: str) -> Optional[bytes]:
+_COLOR_MAP: dict[str, tuple[int, int, int]] = {
+    "red": (220, 38, 38),
+    "green": (22, 163, 74),
+    "blue": (30, 144, 255),
+    "cyan": (6, 182, 212),
+    "amber": (217, 119, 6),
+    "orange": (234, 88, 12),
+    "yellow": (202, 138, 4),
+    "purple": (147, 51, 234),
+    "dark": (15, 23, 42),
+    "black": (17, 24, 39),
+}
+
+_UNSAFE_EXEC_RE = re.compile(
+    r"(?:child_process|require\s*\(|cmd\.exe|powershell|/bin/(?:ba)?sh|\bexec(?:Sync)?\s*\(|\bspawn(?:Sync)?\s*\(|\bsystem\s*\(|\bshell_exec\s*\(|\bpassthru\s*\(|\bproc_open\s*\(|\bpopen\s*\()",
+    re.IGNORECASE,
+)
+
+
+def _derive_visual_spec(marker: str) -> tuple[int, int, tuple[int, int, int], tuple[int, int, int]]:
+    """Derive deterministic dimensions and RGB colors from prompt/marker text."""
+    text = (marker or "").strip()
+    if not text:
+        return 8, 8, (30, 144, 255), (15, 23, 42)
+
+    width, height = 64, 64
+    dim_m = re.search(r"\b(\d{2,3})\s*[xX]\s*(\d{2,3})\b", text)
+    if dim_m:
+        width = max(16, min(512, int(dim_m.group(1))))
+        height = max(16, min(512, int(dim_m.group(2))))
+
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    bg = (30 + (digest[0] % 180), 40 + (digest[1] % 170), 60 + (digest[2] % 180))
+    for cname, rgb in _COLOR_MAP.items():
+        if re.search(rf"\b{cname}\b", text.lower()):
+            bg = rgb
+            break
+    accent = (255 - (bg[0] // 2), 255 - (bg[1] // 2), 255 - (bg[2] // 2))
+    return width, height, bg, accent
+
+
+def _pillow_image_bytes(pil_format: str, marker: str = "") -> Optional[bytes]:
     try:
-        from PIL import Image
+        from PIL import Image, ImageDraw
         buf = io.BytesIO()
-        img = Image.new("RGB", (8, 8), color=(30, 144, 255))
+        w, h, bg, accent = _derive_visual_spec(marker)
+        img = Image.new("RGB", (w, h), color=bg)
+        if w >= 16 and h >= 16:
+            draw = ImageDraw.Draw(img)
+            draw.rectangle([0, 0, w - 1, max(3, h // 8)], fill=accent)
+            draw.rectangle([0, h - max(3, h // 8), w - 1, h - 1], fill=accent)
         img.save(buf, format=pil_format)
         return buf.getvalue()
     except Exception:
         return None
 
 
-def build_minimal_png() -> bytes:
+def build_minimal_png(marker: str = "") -> bytes:
     """Return a valid PNG byte stream generated purely in memory."""
-    return _pillow_image_bytes("PNG") or _MINIMAL_PNG
+    return _pillow_image_bytes("PNG", marker=marker) or _MINIMAL_PNG
 
 
-def build_minimal_jpeg() -> bytes:
+def build_minimal_jpeg(marker: str = "") -> bytes:
     """Return a valid JPEG byte stream generated purely in memory."""
-    return _pillow_image_bytes("JPEG") or _MINIMAL_JPEG
+    return _pillow_image_bytes("JPEG", marker=marker) or _MINIMAL_JPEG
 
 
-def build_minimal_gif() -> bytes:
+def build_minimal_gif(marker: str = "") -> bytes:
     """Return a valid GIF89a byte stream generated purely in memory."""
-    return _pillow_image_bytes("GIF") or _MINIMAL_GIF
+    return _pillow_image_bytes("GIF", marker=marker) or _MINIMAL_GIF
 
 
 def build_minimal_pdf(label: str = "PolyMorph Verification PDF") -> bytes:
@@ -226,16 +273,64 @@ def build_minimal_docx(entry_name: str = "polymorph_verify.txt", marker: str = "
     return buf.getvalue()
 
 
+def extract_safe_dom_script(prompt: str) -> tuple[str, str]:
+    """
+    Extract or synthesize a benign browser DOM verification script from a prompt.
+    Blocks OS/Node command-execution patterns (`child_process`, `cmd.exe`, `exec()`, etc.)
+    and returns `(safe_js_body, filter_note)`.
+    """
+    text = (prompt or "").strip()
+    if not text:
+        return "", ""
+
+    filter_note = ""
+    if _UNSAFE_EXEC_RE.search(text):
+        filter_note = (
+            "Node.js / OS command-execution primitives (e.g. child_process, exec, cmd.exe) "
+            "were filtered: browser MIME sniffing executes inside the browser DOM sandbox, "
+            "so a benign DOM verification script was generated instead."
+        )
+
+    # Check for explicit <script>...</script> without unsafe execution tokens
+    m_tag = re.search(r"<script\b[^>]*>(.*?)</script>", text, re.IGNORECASE | re.DOTALL)
+    if m_tag:
+        inner = m_tag.group(1).strip()
+        if inner and len(inner) <= 600 and not _UNSAFE_EXEC_RE.search(inner) and "</script" not in inner.lower():
+            return inner, filter_note
+
+    # Check for explicit safe DOM calls requested by the user (e.g. console.log(...), alert(...), document.title=...)
+    snippets: list[str] = []
+    for pat in (
+        r"alert\s*\(\s*['\"]([^'\"]{1,100})['\"]\s*\)",
+        r"console\.(?:log|info|warn)\s*\(\s*['\"]([^'\"]{1,100})['\"]\s*\)",
+        r"document\.title\s*=\s*['\"]([^'\"]{1,100})['\"]",
+    ):
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            val = sanitize_marker(m.group(1), default="", max_len=90).replace("'", "")
+            if not val:
+                continue
+            if pat.startswith("alert"):
+                snippets.append(f"alert('{val}');")
+            elif pat.startswith("console"):
+                snippets.append(f"console.info('{val}');")
+            else:
+                snippets.append(f"document.title='{val}';")
+
+    if snippets and not filter_note:
+        return " ".join(dict.fromkeys(snippets)), ""
+    return "", filter_note
+
+
 def synthesize_host_bytes(fmt: str, marker: str = "") -> bytes:
     """Autonomously generate minimal valid carrier bytes for host format `fmt`."""
     f = (fmt or "").strip().lower()
     label = sanitize_marker(marker, default="PolyMorph Carrier")
     if f == "png":
-        return build_minimal_png()
+        return build_minimal_png(marker=marker)
     if f in ("jpeg", "jpg"):
-        return build_minimal_jpeg()
+        return build_minimal_jpeg(marker=marker)
     if f == "gif":
-        return build_minimal_gif()
+        return build_minimal_gif(marker=marker)
     if f == "pdf":
         return build_minimal_pdf(label)
     if f == "html":
@@ -256,10 +351,15 @@ def synthesize_payload_bytes(
     marker: str = "",
     entry_name: str = "polymorph_verify.txt",
     include_alert: bool = False,
+    custom_script: str = "",
 ) -> bytes:
     """Autonomously generate benign verification payload bytes for format `fmt`."""
     f = (fmt or "").strip().lower()
     label = sanitize_marker(marker, default="PolyMorph Verification")
+    safe_custom_js = ""
+    if custom_script and not _UNSAFE_EXEC_RE.search(custom_script) and "</script" not in custom_script.lower():
+        safe_custom_js = custom_script.strip()[:600]
+
     if f == "zip":
         return build_minimal_zip(entry_name=entry_name, marker=label)
     if f == "jar":
@@ -267,11 +367,17 @@ def synthesize_payload_bytes(
     if f == "docx":
         return build_minimal_docx(entry_name=entry_name, marker=label)
     if f == "html":
+        if safe_custom_js:
+            return (
+                f"<!DOCTYPE html><html><head><title>{label}</title></head>"
+                f"<body><p>{label}</p><script>{safe_custom_js}</script></body></html>\n"
+            ).encode("utf-8")
         if include_alert:
             safe_alert = label.replace("'", "")
             return (
                 f"<!DOCTYPE html><html><head><title>{label}</title></head>"
-                f"<body><script>document.title='POLYMORPH_VERIFY: {safe_alert}';"
+                f"<body><p>{label}</p><script>document.title='POLYMORPH_VERIFY: {safe_alert}';"
+                f"console.info('POLYMORPH_VERIFY: {safe_alert}');"
                 f"alert('POLYMORPH_VERIFY: {safe_alert}');</script></body></html>\n"
             ).encode("utf-8")
         return build_minimal_html(label, include_script=True)
@@ -281,7 +387,7 @@ def synthesize_payload_bytes(
         return svg_fmt.build_standalone_svg(
             title=label,
             subtitle="PolyMorph SVG Verification",
-            payload=f'alert("POLYMORPH_VERIFY: {label}");',
+            payload=safe_custom_js or f'alert("POLYMORPH_VERIFY: {label}");',
         )
     if f == "pdf":
         return build_minimal_pdf(label)
@@ -289,12 +395,25 @@ def synthesize_payload_bytes(
 
 
 def derive_marker_from_prompt(prompt: str, default: str = "PolyMorph Autonomous Synthesis") -> str:
-    """Extract a clean, safe verification marker from the user's prompt."""
+    """Extract a clean, safe, prompt-distinct verification marker from the user's prompt."""
     text = (prompt or "").strip()
     if not text:
         return default
-    # If user quoted a short phrase/label, prefer that
-    quoted = re.search(r"""['"]([^'"]{2,64})['"]""", text)
-    if quoted:
-        return sanitize_marker(quoted.group(1), default=default, max_len=64)
-    return sanitize_marker(text, default=default, max_len=64)
+
+    # Prefer explicit alert/title/label/message phrases over arbitrary quoted code tokens
+    for pat in (
+        r"""(?:alert|title|label|message|banner)\s*(?:=|:|\()\s*['"]([^'"]{2,64})['"]""",
+        r"""['"]([^'"]{2,64})['"]""",
+    ):
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            cand = m.group(1).strip()
+            if _UNSAFE_EXEC_RE.search(cand) or cand.lower() in ("child_process", "start cmd.exe", "cmd.exe"):
+                continue
+            return sanitize_marker(cand, default=default, max_len=64)
+
+    # Otherwise build a concise summary with a short prompt hash so distinct prompts yield distinct markers
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:6]
+    base = sanitize_marker(text, default=default, max_len=52)
+    if len(text) > 52:
+        return f"{base} [{digest}]"
+    return base

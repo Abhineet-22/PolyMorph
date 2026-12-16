@@ -28,6 +28,7 @@ from typing import Any, Optional
 
 from .autonomous_synthesizer import (
     derive_marker_from_prompt,
+    extract_safe_dom_script,
     sanitize_entry_name,
     sanitize_marker,
     synthesize_host_bytes,
@@ -162,6 +163,7 @@ def _build_crafter_tools() -> list[dict[str, Any]]:
                         "strategy": {"type": "string", "description": "'append', 'inject', or 'auto'."},
                         "verification_label": {"type": "string", "description": "Optional short benign label/marker derived from the user prompt."},
                         "archive_entry": {"type": "string", "description": "Optional safe filename inside ZIP/JAR/DOCX (e.g. verify.txt)."},
+                        "custom_script": {"type": "string", "description": "Optional benign browser DOM script (e.g. alert/console.info/document.title) when payload is HTML."},
                         "sample_a": {"type": "string", "description": "Optional host sample filename if explicitly requested."},
                         "sample_b": {"type": "string", "description": "Optional payload sample filename if explicitly requested."},
                     },
@@ -421,6 +423,7 @@ def _synthesize_polyglot_artifact(
     samples: list[dict[str, Any]],
     verification_label: str = "",
     archive_entry: str = "polymorph_verify.txt",
+    custom_script: str = "",
 ) -> dict[str, Any]:
     """
     Build and validate a dual-format Class I polyglot artifact via Constructor.build_bytes().
@@ -459,6 +462,7 @@ def _synthesize_polyglot_artifact(
             marker=label,
             entry_name=safe_entry,
             include_alert=True,
+            custom_script=custom_script,
         )
         source_b = f"autonomous:{fb}"
 
@@ -548,6 +552,7 @@ class CrafterGuideAgent:
         marker = derive_marker_from_prompt(goal_str, default=f"PolyMorph {res.fmt_a.upper()}+{res.fmt_b.upper()} Verification")
         entry_match = re.search(r"\b([A-Za-z0-9_-]{1,40}\.(?:txt|json|md|xml))\b", goal_str, re.IGNORECASE)
         archive_entry = entry_match.group(1) if entry_match else "polymorph_verify.txt"
+        safe_script, _ = extract_safe_dom_script(goal_str)
 
         if res.vector_class == "embedded_cwe506_class_2" or (res.fmt_a == "svg" and res.fmt_b != "zip"):
             msg = derive_marker_from_prompt(goal_str, default="PolyMorph CWE-506 SVG DOM Verification")
@@ -570,6 +575,7 @@ class CrafterGuideAgent:
             samples=samples,
             verification_label=marker,
             archive_entry=archive_entry,
+            custom_script=safe_script,
         )
 
     # ── Ollama tool-calling loop ──────────────────────────────────────────────
@@ -759,6 +765,7 @@ class CrafterGuideAgent:
                 samples=samples,
                 verification_label=str(args.get("verification_label") or ""),
                 archive_entry=str(args.get("archive_entry") or "polymorph_verify.txt"),
+                custom_script=str(args.get("custom_script") or ""),
             )
             if art.get("success"):
                 built_holder["artifact"] = art
@@ -777,13 +784,18 @@ class CrafterGuideAgent:
         valid_names = set(FormatRegistry.all_names())
         fmt_a = str(parsed.get("fmt_a") or "png").strip().lower()
         fmt_b = str(parsed.get("fmt_b") or "zip").strip().lower()
-        if fmt_a == "svg" and fmt_b in ("script", "js", "javascript"):
+        if fmt_a == "jpg":
+            fmt_a = "jpeg"
+        if fmt_b == "jpg":
+            fmt_b = "jpeg"
+        if fmt_b in ("script", "js", "javascript"):
             fmt_b = "html"
         strategy = str(parsed.get("strategy") or "auto").strip().lower()
         vector_class = str(parsed.get("vector_class") or "polyglot_class_1").strip()
 
         if fmt_a not in valid_names or fmt_b not in valid_names:
             fb = self._deterministic_guide(context, samples)
+            fb.mode = "ollama_crafter_agent"
             fb.trace = trace
             fb.model = model
             fb.error = f"Model suggested unsupported formats ({fmt_a}, {fmt_b}); normalized via contracts."
@@ -847,12 +859,13 @@ class CrafterGuideAgent:
     @staticmethod
     def _extract_prompt_pair(goal: str) -> Optional[tuple[str, str, Optional[str]]]:
         """
-        Parse explicit format pairs from a user prompt (e.g. 'gif+html', 'pdf and zip',
-        'jpeg with php', 'inject html inside png'). Returns (fmt_a, fmt_b, strategy_hint)
-        if a viable pair is found.
+        Parse explicit format pairs and JS/MIME/archive synonyms from a user prompt
+        (e.g. 'gif+html', 'pdf and zip', 'JS payload ... png,jpg,gif', 'inject html inside png').
+        Returns (fmt_a, fmt_b, strategy_hint) if a viable pair is found.
         """
         if not goal:
             return None
+        goal_l = goal.lower()
         token_map = {
             "png": "png",
             "jpeg": "jpeg",
@@ -860,45 +873,79 @@ class CrafterGuideAgent:
             "gif": "gif",
             "pdf": "pdf",
             "html": "html",
+            "js": "html",
+            "javascript": "html",
             "php": "php",
             "svg": "svg",
             "zip": "zip",
             "docx": "docx",
             "jar": "jar",
         }
-        tokens = re.findall(r"\b(png|jpe?g|gif|pdf|html|php|svg|zip|docx|jar)\b", goal.lower())
+        tokens = re.findall(r"\b(png|jpe?g|gif|pdf|html|javascript|js|php|svg|zip|docx|jar)\b", goal_l)
         seen: list[str] = []
         for t in tokens:
             norm = token_map[t]
             if norm not in seen:
                 seen.append(norm)
+
+        # Infer payload synonym from MIME-sniffing / XSS / Zip-Slip terminology when needed
+        if "html" not in seen and re.search(r"\bmime[\s-]*sniff(?:ing)?\b|\bxss\b", goal_l):
+            seen.append("html")
+        if "zip" not in seen and re.search(r"\bzip[\s_-]*slip\b", goal_l):
+            seen.append("zip")
+
         if len(seen) < 2:
             return None
 
         strat_hint: Optional[str] = None
-        if re.search(r"\binject\b|\bchunk\b|\bcomment\b|\bmetadata\b|\btext\b", goal.lower()):
+        if re.search(r"\binject\b|\bchunk\b|\bcomment\b|\bmetadata\b|\btext\b|\bmime[\s-]*sniff", goal_l):
             strat_hint = "inject"
-        elif re.search(r"\bappend\b|\beof\b|\btrailer\b", goal.lower()):
+        elif re.search(r"\bappend\b|\beof\b|\btrailer\b", goal_l):
             strat_hint = "append"
 
-        # Handle "<payload> inside/in/into <host>" phrasing
+        candidates: list[tuple[str, str]] = []
+
+        # 1. Explicit "<payload> inside/in/into <host>" phrasing
         reversed_phrasing = re.search(
-            r"\b(zip|html|php|docx|jar|pdf|svg)\b\s+(?:in|into|inside|embedded\s+in)\s+\b(png|jpe?g|gif|pdf|html|svg)\b",
-            goal.lower(),
+            r"\b(zip|html|javascript|js|php|docx|jar|pdf|svg)\b\s+(?:in|into|inside|embedded\s+in)\s+(?:a\s+|an\s+)?\b(png|jpe?g|gif|pdf|html|svg)\b",
+            goal_l,
         )
         if reversed_phrasing:
-            cand_a = token_map[reversed_phrasing.group(2)]
-            cand_b = token_map[reversed_phrasing.group(1)]
-            candidates = [(cand_a, cand_b), (seen[0], seen[1])]
-        else:
-            candidates = [(seen[0], seen[1]), (seen[1], seen[0])]
+            candidates.append((token_map[reversed_phrasing.group(2)], token_map[reversed_phrasing.group(1)]))
+
+        # 2. Explicit "using/via/as <host>" preference
+        preferred_hosts: list[str] = []
+        for m in re.finditer(r"\b(?:using|via|as|carrier|host)\s+(?:a\s+|an\s+)?\b(png|jpe?g|gif|pdf|svg)\b", goal_l):
+            h = token_map[m.group(1)]
+            if h not in preferred_hosts:
+                preferred_hosts.append(h)
+
+        # 3. Prioritize (carrier, payload) pairings so multi-format lists like "png,jpg,gif" pair with payload instead of each other
+        carrier_set = ("png", "jpeg", "gif", "pdf", "svg", "html")
+        payload_set = ("html", "php", "zip", "docx", "jar", "pdf", "svg")
+        hosts = preferred_hosts + [f for f in seen if f in carrier_set and f not in preferred_hosts]
+        payloads = [f for f in seen if f in payload_set]
+
+        for h in hosts:
+            for p in payloads:
+                if h != p and (h, p) not in candidates:
+                    # Avoid pairing two image carriers or choosing html+pdf ahead of image+payload unless requested
+                    if h in ("png", "jpeg", "gif") and p in ("html", "php", "zip", "docx", "jar"):
+                        candidates.append((h, p))
+        for h in hosts:
+            for p in payloads:
+                if h != p and (h, p) not in candidates:
+                    candidates.append((h, p))
 
         for fa, fb in candidates:
             if fa == fb:
                 continue
             if fa == "svg" and fb == "html":
                 return ("svg", "html", "inject")
-            check = _verify_pair_tool(fa, fb, strat_hint)
+            effective_strat = strat_hint
+            if effective_strat is None and fa in ("png", "jpeg", "gif") and fb in ("html", "php"):
+                effective_strat = "inject"
+            check = _verify_pair_tool(fa, fb, effective_strat)
             if check.get("compatible"):
                 return (fa, fb, check["chosen_strategy"])
             auto_check = _verify_pair_tool(fa, fb, None)
@@ -1031,6 +1078,9 @@ class CrafterGuideAgent:
 
         can_build = not (fmt_a == "svg" and fmt_b == "html")
         pair_desc = FormatRegistry.describe_pair(fmt_a, fmt_b) if (fmt_a in FormatRegistry.all_names() and fmt_b in FormatRegistry.all_names()) else ""
+        _, filter_note = extract_safe_dom_script(str(context.get("goal") or ""))
+        if filter_note and filter_note not in caveats:
+            caveats.insert(0, filter_note)
 
         return CrafterGuidanceResult(
             mode="deterministic_contract_fallback",
