@@ -36,6 +36,7 @@ from .autonomous_synthesizer import (
 )
 from .combination_engine import CombinationEngine
 from .constructor import Constructor
+from .crafter_evidence import RunRecord, bounded_json
 from .format_registry import FormatRegistry
 from ..formats import svg as svg_fmt
 from ..probe.agentic_recon import DEFAULT_OLLAMA_URL, OllamaToolClient
@@ -201,6 +202,7 @@ class CrafterGuidanceResult:
     trace: list[dict[str, Any]] = field(default_factory=list)
     pair_analysis: str = ""
     built_artifact: Optional[dict[str, Any]] = None
+    run: dict[str, Any] = field(default_factory=dict)
     error: str = ""
 
     def as_dict(self) -> dict[str, Any]:
@@ -221,6 +223,7 @@ class CrafterGuidanceResult:
             "trace": self.trace,
             "pair_analysis": self.pair_analysis,
             "built_artifact": self.built_artifact,
+            "run": self.run,
             "error": self.error,
         }
 
@@ -445,13 +448,20 @@ def _synthesize_svg_artifact(
         "sha256": sha,
         "notes": notes,
         "both_valid": xml_ok and script_ok,
+        "validation_claim": "svg_markers_detected" if xml_ok and script_ok else "validation_failed",
+        "runtime_evaluation": "not_run",
+        "builder": "python_svg",
         "validation_a": {
+            "status": "valid" if xml_ok else "invalid",
+            "method": "is_valid_xml_svg", "evidence": "heuristic", "confidence": "low",
             "valid": xml_ok,
-            "detail": "SVG: W3C SVG namespace & single root <svg> verified." if xml_ok else "SVG structure warning.",
+            "detail": "SVG tag and namespace markers detected." if xml_ok else "Missing SVG markers.",
         },
         "validation_b": {
+            "status": "valid" if script_ok else "invalid",
+            "method": "extract_scripts", "evidence": "presence", "confidence": "low",
             "valid": script_ok,
-            "detail": f"CWE-506 Script: {len(scripts)} CDATA <script> block(s) verified." if script_ok else "No script block found.",
+            "detail": f"Script blocks detected: {len(scripts)}. Execution untested." if script_ok else "No script block found.",
         },
         "hex_head": _format_hex_preview(data, limit=128),
         "hex_tail": _format_hex_preview(data[-128:], limit=128) if len(data) > 128 else "",
@@ -533,18 +543,11 @@ def _synthesize_polyglot_artifact(
         "size_bytes": res.size_bytes,
         "sha256": res.sha256,
         "notes": res.notes,
-        "both_valid": res.both_valid,
+        **res.validation_report(),
+        "builder": "python_constructor",
         "autonomous": (path_a is None and path_b is None),
         "source_a": source_a,
         "source_b": source_b,
-        "validation_a": {
-            "valid": res.validation_a.valid if res.validation_a else False,
-            "detail": res.validation_a.detail if res.validation_a else "Not tested",
-        },
-        "validation_b": {
-            "valid": res.validation_b.valid if res.validation_b else False,
-            "detail": res.validation_b.detail if res.validation_b else "Not tested",
-        },
         "hex_head": _format_hex_preview(res.data, limit=128),
         "hex_tail": _format_hex_preview(res.data[-128:], limit=128) if len(res.data) > 128 else "",
         "download_url": f"/api/crafter/download/{out_filename}",
@@ -571,21 +574,64 @@ class CrafterGuideAgent:
         self.project_root = project_root or PROJECT_ROOT
         self.storage_dir = storage_dir or (self.project_root / "studio" / "backend" / "storage")
 
-    def guide(self, context: dict[str, Any], auto_craft: bool = True) -> CrafterGuidanceResult:
-        """Analyze goal + recon context via Ollama tool-calling and synthesize the test artifact."""
+    def guide(self, context: dict[str, Any], auto_craft: bool = True,
+              include_transcript: bool = False) -> CrafterGuidanceResult:
         samples = list_workspace_samples(self.project_root)
         model = self.client.get_available_model(self.preferred_model)
-        if model and _REQUESTS_OK:
+        unavailable = bool(self.preferred_model and self.preferred_model != model)
+        if unavailable:
+            model = None
+        run = RunRecord(self.preferred_model, model, self.client.model_digests.get(model),
+                        auto_craft, include_transcript)
+        run.data["sample_count"] = len(samples)
+        if unavailable:
+            res = self._deterministic_guide(context, samples)
+            res.error = "Requested model unavailable. No substitute model was called."
+        elif model and _REQUESTS_OK:
             try:
-                res = self._run_ollama_loop(context, samples, model)
+                res = self._run_ollama_loop(context, samples, model, run)
             except Exception as exc:
                 res = self._deterministic_guide(context, samples)
-                res.error = f"Ollama crafter loop failed ({exc}); used deterministic fallback."
+                res.error = f"Model loop failed ({type(exc).__name__}). Used Python fallback."
         else:
             res = self._deterministic_guide(context, samples)
 
-        if auto_craft and res.built_artifact is None:
+        if res.mode == "deterministic_contract_fallback":
+            res.trace = run.trace + res.trace
+        elif run.data["model_plan"]:
+            # Compare only planning decisions. The baseline never builds a file.
+            baseline = self._deterministic_guide(context, samples)
+            run.data["matches_python_baseline"] = {
+                field: run.data["model_plan"].get(field) == getattr(baseline, field)
+                for field in ("fmt_a", "fmt_b", "strategy")
+            }
+        # A finalisation timeout must never trigger a second file write.
+        if run.artifact.get("artifact"):
+            art = run.artifact["artifact"]
+            run.data["build_origin"] = "model_tool_request"
+            res.built_artifact = art
+            if art.get("fmt_a") == "svg" and art.get("fmt_b") == "script":
+                res.vector_class = "embedded_cwe506_class_2"
+                res.fmt_a, res.fmt_b, res.strategy = "svg", "html", "cwe-506-embed"
+                res.can_build_with_constructor = False
+                res.pair_analysis = "Standalone SVG structure and script presence only."
+            elif art.get("fmt_a") and art.get("fmt_b"):
+                res.vector_class = "polyglot_class_1"
+                res.fmt_a, res.fmt_b, res.strategy = art["fmt_a"], art["fmt_b"], art["strategy"]
+                res.can_build_with_constructor = True
+                res.pair_analysis = FormatRegistry.describe_pair(res.fmt_a, res.fmt_b)
+            if art.get("alignment_note"):
+                res.caveats.insert(0, art["alignment_note"])
+                run.data["corrections"].append({"tool_alignment": art["alignment_note"]})
+        elif (auto_craft and not unavailable
+              and not any("goal" in row["fields"] for row in run.data["omissions"])):
+            run.data["build_origin"] = "python_auto"
             res.built_artifact = self._auto_synthesize_from_plan(res, context, samples)
+        if res.built_artifact and res.built_artifact.get("source_b") == "autonomous:php":
+            res.caveats.insert(0, "The generated PHP component is a runtime verification marker.")
+        if not auto_craft:
+            res.caveats.insert(0, "Plan only. No file was created or tested.")
+        run.finish(res)
         return res
 
     def _auto_synthesize_from_plan(
@@ -624,10 +670,15 @@ class CrafterGuideAgent:
     # ── Ollama tool-calling loop ──────────────────────────────────────────────
 
     def _run_ollama_loop(
-        self, context: dict[str, Any], samples: list[dict[str, Any]], model: str
+        self, context: dict[str, Any], samples: list[dict[str, Any]], model: str, run: RunRecord
     ) -> CrafterGuidanceResult:
         catalog = _compact_format_catalog()
         tools = _build_crafter_tools()
+        planning = not run.data["auto_craft"]
+        if planning:
+            tools = [t for t in tools if t["function"]["name"] in {"inspect_format_spec", "verify_build_plan"}]
+        allowed = {t["function"]["name"] for t in tools}
+        run.data["catalog_count"] = len(catalog)
         goal_str = str(context.get("goal") or "")
         expected_pair = self._extract_prompt_pair(goal_str)
         contract_hint = ""
@@ -640,28 +691,37 @@ class CrafterGuideAgent:
                 + ". Do NOT substitute another format (such as switching php to html).\n"
             )
 
+        run.data["prompt_pair"] = expected_pair
+        omitted = []
+        encoded = bounded_json(context, 5500, omitted)
+        run.data["context_fields"] = [k for k in context if k not in omitted]
+        if omitted:
+            run.data["omissions"].append({"section": "context", "fields": omitted})
+        if "goal" in omitted:
+            fb = self._deterministic_guide(context, samples)
+            fb.error = "The goal exceeds the context budget. No model call or build was made."
+            return fb
+        system = _SYSTEM_PROMPT
+        instruction = "Select and verify the approach, use one synthesis tool and return the final JSON plan."
+        if planning:
+            system = ("Planning only. Review local file format compatibility. Never construct a file. "
+                      "Return a JSON object with fmt_a, fmt_b, strategy, vector_class, rationale and caveats.")
+            instruction = "Return the compatibility plan only. No artifact has been built."
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": (
-                    f"TARGET & OBJECTIVE CONTEXT:\n{json.dumps(context, default=str)[:5500]}\n"
-                    f"{contract_hint}\n"
-                    f"REGISTERED FORMAT CATALOG:\n{json.dumps(catalog)}\n\n"
-                    f"OPTIONAL WORKSPACE SAMPLES (NOT REQUIRED — autonomous in-memory synthesis is active):\n{json.dumps(samples)}\n\n"
-                    "Select and verify the right approach, synthesize the file autonomously using `synthesize_svg_artifact` "
-                    "(for SVG CWE-506 requests) or `synthesize_polyglot_artifact` (for dual-format polyglots), "
-                    "then output the final JSON plan."
-                ),
-            },
+            {"role": "system", "content": system},
+            {"role": "user", "content": (
+                f"TARGET & OBJECTIVE CONTEXT:\n{encoded}\n{contract_hint}\n"
+                f"REGISTERED FORMAT CATALOG:\n{json.dumps(catalog)}\n\n"
+                f"OPTIONAL WORKSPACE SAMPLE METADATA:\n{json.dumps(samples)}\n\n"
+                f"{instruction}"
+            )},
         ]
-
-        trace: list[dict[str, Any]] = []
+        trace = run.trace
         raw_final = ""
-        built_holder: dict[str, Any] = {}
+        built_holder = run.artifact
 
         for turn in range(1, self.max_turns + 1):
-            resp = self.client.chat(model=model, messages=messages, tools=tools, timeout=60)
+            resp = run.chat(self.client, model, messages, tools, timeout=60)
             msg = resp.get("message", {})
             messages.append(msg)
 
@@ -674,7 +734,7 @@ class CrafterGuideAgent:
                     "turn": turn,
                     "tool": "FINAL_PLAN",
                     "args": {},
-                    "result": "Generated guidance plan.",
+                    "result": "Received final response.",
                 })
                 break
 
@@ -690,8 +750,9 @@ class CrafterGuideAgent:
                 else:
                     args = dict(raw_args or {})
 
-                # Prevent calling a second synthesis tool in the same turn once one succeeded
-                if name in ("synthesize_svg_artifact", "synthesize_polyglot_artifact") and built_holder.get("artifact"):
+                if name not in allowed:
+                    out = {"skipped": True, "reason": "Tool unavailable in this mode."}
+                elif name in ("synthesize_svg_artifact", "synthesize_polyglot_artifact") and built_holder.get("artifact"):
                     out = {
                         "skipped": True,
                         "reason": (
@@ -711,65 +772,33 @@ class CrafterGuideAgent:
                 model_view = {k: v for k, v in out.items() if k not in ("hex_head", "hex_tail")}
                 if built_holder.get("artifact"):
                     model_view["next_action"] = "Artifact already synthesized. Do NOT call any more tools; output ONLY the final JSON plan now."
-                messages.append({
-                    "role": "tool",
-                    "name": name,
-                    "content": json.dumps(model_view, default=str)[:8000],
-                })
+                missing = []
+                encoded_result = bounded_json(model_view, 8000, missing)
+                if missing:
+                    run.data["omissions"].append({"section": name, "turn": turn, "fields": missing})
+                messages.append({"role": "tool", "name": name, "content": encoded_result})
+                run.capture(messages)
 
             # Immediately finalize (tools=[]) once an artifact has been synthesized so the model cannot switch formats on a later turn
             if built_holder.get("artifact"):
-                final_resp = self.client.chat(model=model, messages=messages, tools=[], timeout=45)
+                final_resp = run.chat(self.client, model, messages, [], timeout=45)
                 raw_final = (final_resp.get("message", {}).get("content") or "").strip()
                 trace.append({
                     "turn": turn + 1,
                     "tool": "FINAL_PLAN",
                     "args": {},
-                    "result": "Generated guidance plan.",
+                    "result": "Received final response.",
                 })
                 break
 
         parsed = _extract_json_object(raw_final)
-        if not parsed:
+        if not parsed or not _valid_plan(parsed):
             fb = self._deterministic_guide(context, samples)
-            fb.mode = "ollama_crafter_agent"
-            fb.model = model
-            fb.trace = trace
-            fb.built_artifact = built_holder.get("artifact")
-            if raw_final:
-                fb.rationale = raw_final[:600]
+            fb.error = "No valid JSON plan received. Used Python fallback."
             return fb
-
-        final_res = self._validate_and_finalize(parsed, samples, model=model, trace=trace, context=context)
-        if built_holder.get("artifact"):
-            art = built_holder["artifact"]
-            final_res.built_artifact = art
-            # Ensure top-level plan metadata strictly matches the synthesized artifact
-            if art.get("fmt_a") == "svg" and art.get("fmt_b") == "script":
-                final_res.vector_class = "embedded_cwe506_class_2"
-                final_res.fmt_a = "svg"
-                final_res.fmt_b = "html"
-                final_res.strategy = "cwe-506-embed"
-                final_res.can_build_with_constructor = False
-            elif art.get("fmt_a") and art.get("fmt_b"):
-                final_res.vector_class = "polyglot_class_1"
-                final_res.fmt_a = art["fmt_a"]
-                final_res.fmt_b = art["fmt_b"]
-                final_res.strategy = art.get("strategy", final_res.strategy)
-                final_res.can_build_with_constructor = True
-                if art.get("fmt_a") in FormatRegistry.all_names() and art.get("fmt_b") in FormatRegistry.all_names():
-                    final_res.pair_analysis = FormatRegistry.describe_pair(art["fmt_a"], art["fmt_b"])
-                if art.get("alignment_note"):
-                    if art["alignment_note"] not in final_res.caveats:
-                        final_res.caveats.insert(0, art["alignment_note"])
-                    if art["fmt_b"] == "php" and re.search(r"\b(?:web[\s_-]*shell|shell_exec|system|passthru)\b", goal_str.lower()):
-                        php_note = (
-                            "Benign PHP verification tag embedded (<?php echo 'POLYMORPH_VERIFY:..._' . phpversion(); ?>) "
-                            "instead of OS command-execution shell functions (system/exec/shell_exec) for safe execution verification."
-                        )
-                        if php_note not in final_res.caveats:
-                            final_res.caveats.insert(1, php_note)
-        return final_res
+        run.data["model_plan"] = {k: parsed.get(k) for k in
+                                  ("fmt_a", "fmt_b", "strategy", "vector_class", "sample_a", "sample_b")}
+        return self._validate_and_finalize(parsed, samples, model=model, trace=trace, context=context)
 
     def _dispatch_tool(
         self,
@@ -874,9 +903,6 @@ class CrafterGuideAgent:
 
         if fmt_a not in valid_names or fmt_b not in valid_names:
             fb = self._deterministic_guide(context, samples)
-            fb.mode = "ollama_crafter_agent"
-            fb.trace = trace
-            fb.model = model
             fb.error = f"Model suggested unsupported formats ({fmt_a}, {fmt_b}); normalized via contracts."
             return fb
 
@@ -895,9 +921,6 @@ class CrafterGuideAgent:
                     pair_desc = auto_check.get("analysis", "")
                 else:
                     fb = self._deterministic_guide(context, samples)
-                    fb.mode = "ollama_crafter_agent"
-                    fb.model = model
-                    fb.trace = trace
                     fb.error = f"Pair '{fmt_a}+{fmt_b}' failed CombinationEngine check; selected viable alternative."
                     return fb
             else:
@@ -1209,6 +1232,19 @@ class CrafterGuideAgent:
         )
 
 
+def _valid_plan(obj: dict) -> bool:
+    required = ("fmt_a", "fmt_b", "strategy")
+    optional = ("sample_a", "sample_b", "cwe_ref", "rationale", "vector_class")
+    return (
+        all(isinstance(obj.get(k), str) and obj[k].strip() for k in required)
+        and obj["strategy"].strip().lower() in {"append", "inject", "auto", "cwe-506-embed"}
+        and all(isinstance(obj.get(k, ""), str) for k in optional)
+        and obj.get("vector_class", "polyglot_class_1") in {"polyglot_class_1", "embedded_cwe506_class_2"}
+        and all(isinstance(obj.get(k, []), list) and all(isinstance(x, str) for x in obj.get(k, []))
+                for k in ("caveats", "delivery_steps"))
+    )
+
+
 def _extract_json_object(raw: str) -> Optional[dict[str, Any]]:
     if not raw:
         return None
@@ -1229,6 +1265,8 @@ def _extract_json_object(raw: str) -> Optional[dict[str, Any]]:
 
 
 def _summarize_crafter_tool(name: str, out: dict[str, Any]) -> str:
+    if out.get("skipped"):
+        return f"skipped ({out.get('reason', '')})"
     if out.get("error"):
         return f"error: {out['error']}"
     if name == "inspect_format_spec":
@@ -1238,7 +1276,5 @@ def _summarize_crafter_tool(name: str, out: dict[str, Any]) -> str:
             return f"compatible -> strategy={out.get('chosen_strategy')}"
         return "class_ii_vector" if out.get("class_ii_vector") else "incompatible"
     if name in ("synthesize_svg_artifact", "synthesize_polyglot_artifact"):
-        if out.get("skipped"):
-            return f"skipped ({out.get('reason', '')})"
         return f"built {out.get('filename')} ({out.get('size_bytes', 0)} B)" if out.get("success") else f"failed: {out.get('error', '')}"
     return "ok"

@@ -16,7 +16,7 @@ class ValidationResult:
 
 class FormatValidator:
     @classmethod
-    def validate(cls, data: bytes, fmt: str) -> ValidationResult:
+    def validate(cls, data: bytes, fmt: str, *, expected_format=None) -> ValidationResult:
         method = cls._VALIDATORS.get(fmt)
         if method is None:
             return ValidationResult(
@@ -28,14 +28,20 @@ class FormatValidator:
                 evidence="signature",
                 confidence="none",
             )
-        valid, detail = method(data)
+        if fmt == "pillow":
+            valid, detail = method(data, expected_format)
+        else:
+            valid, detail = method(data)
         method_name = getattr(method, "__name__", "validator")
         heuristic = method_name in {"_validate_html", "_validate_php"}
-        signature = "magic byte" in detail.lower() or "signature" in detail.lower()
+        # Diagnostic strings may contain user filenames. Never classify a check
+        # by words that could have come from an archive entry.
+        unavailable = detail.startswith(("pypdf unavailable", "Pillow unavailable"))
+        signature = unavailable and "signature" in detail.lower()
         evidence = "signature" if signature else ("heuristic" if heuristic else "parser")
         confidence = "low" if heuristic or signature else "high"
         status = "valid" if valid else "invalid"
-        if "not installed" in detail.lower() or "unavailable" in detail.lower():
+        if unavailable:
             status = "unavailable"
             valid = False
             confidence = "none"
@@ -50,8 +56,9 @@ class FormatValidator:
         )
 
     @classmethod
-    def validate_both(cls, data, fmt_a, fmt_b):
-        return cls.validate(data, fmt_a), cls.validate(data, fmt_b)
+    def validate_both(cls, data, fmt_a, fmt_b, *, expected_a=None, expected_b=None):
+        return (cls.validate(data, fmt_a, expected_format=expected_a),
+                cls.validate(data, fmt_b, expected_format=expected_b))
 
     @staticmethod
     def _validate_pdf(data):
@@ -81,12 +88,16 @@ class FormatValidator:
             return False, f"zipfile: {exc}"
 
     @staticmethod
-    def _validate_pillow(data):
+    def _validate_pillow(data, expected_format=None):
         try:
             from PIL import Image
-            img = Image.open(io.BytesIO(data))
-            img.verify()
-            return True, f"Pillow: {img.format} verified."
+            with Image.open(io.BytesIO(data)) as img:
+                detected = (img.format or "").lower()
+                expected = "jpeg" if expected_format == "jpg" else expected_format
+                if expected in {"png", "jpeg", "gif"} and detected != expected:
+                    return False, f"Pillow identified {detected}, expected {expected}."
+                img.verify()
+                return True, f"Pillow: {img.format} verified."
         except ImportError:
             return False, "Pillow unavailable — image parser check not run."
         except Exception as exc:

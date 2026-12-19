@@ -195,17 +195,22 @@ class AgenticReconResult:
 class OllamaToolClient:
     """Minimal HTTP client for local Ollama /api/tags and /api/chat tool calling."""
 
+    chat_options = {"temperature": 0.1, "num_ctx": 8192}
+
     def __init__(self, base_url: str = DEFAULT_OLLAMA_URL) -> None:
         self.base_url = base_url.rstrip("/")
+        self.model_digests = {}
 
     def get_available_model(self, preferred_model: Optional[str] = None) -> Optional[str]:
+        self.model_digests.clear()
         if not _REQUESTS_OK:
             return None
         try:
             r = requests.get(f"{self.base_url}/api/tags", timeout=2.5)
             if r.status_code != 200:
                 return None
-            models = [m.get("name", "") for m in r.json().get("models", []) if m.get("name")]
+            self.model_digests = {m["name"]: m.get("digest") for m in r.json().get("models", []) if m.get("name")}
+            models = list(self.model_digests)
             if not models:
                 return None
             if preferred_model and preferred_model in models:
@@ -229,7 +234,7 @@ class OllamaToolClient:
             "messages": messages,
             "tools": tools,
             "stream": False,
-            "options": {"temperature": 0.1, "num_ctx": 8192},
+            "options": dict(self.chat_options),
         }
         r = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=timeout)
         r.raise_for_status()

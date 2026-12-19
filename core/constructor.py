@@ -9,7 +9,9 @@ the output against both constituent formats before returning.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, field
+import platform
+from importlib.metadata import PackageNotFoundError, version
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .combination_engine import CombinationEngine
@@ -46,20 +48,47 @@ class PolyglotResult:
         if self.data:
             self.size_bytes = len(self.data)
             self.sha256 = hashlib.sha256(self.data).hexdigest()
-        if self.validation_a and self.validation_b:
-            self.both_valid = (
-                self.validation_a.valid and self.validation_b.valid
-            )
-            evidence = {self.validation_a.evidence, self.validation_b.evidence}
-            statuses = {self.validation_a.status, self.validation_b.status}
-            if "unavailable" in statuses or "skipped" in statuses:
-                self.validation_claim = "incomplete"
-            elif evidence == {"parser"}:
-                self.validation_claim = "dual_parser_verified"
-            elif self.both_valid:
+        self.both_valid = False
+        a, b = self.validation_a, self.validation_b
+        if not a and not b:
+            self.validation_claim = "not_run"
+        elif not a or not b or {a.status, b.status} & {"unavailable", "skipped", "not_run"}:
+            self.validation_claim = "incomplete"
+        elif not (a.valid and b.valid and a.status == b.status == "valid"):
+            self.validation_claim = "validation_failed"
+        else:
+            self.both_valid = True
+            if a.evidence != "parser" or b.evidence != "parser":
                 self.validation_claim = "mixed_parser_and_heuristic"
+            elif {self.fmt_a, self.fmt_b} & {"jar", "docx"}:
+                self.validation_claim = "container_checks_passed"
+            elif not a.method or not b.method or a.method == b.method:
+                self.validation_claim = "checks_passed"
             else:
-                self.validation_claim = "validation_failed"
+                self.validation_claim = "dual_parser_verified"
+
+    def validation_report(self) -> dict:
+        def describe(check):
+            if check is None:
+                return {
+                    "valid": False, "detail": "Not tested", "status": "not_run",
+                    "method": "", "evidence": "", "confidence": "none",
+                }
+            details = asdict(check)
+            package = {"_validate_pillow": "Pillow", "_validate_pdf": "pypdf"}.get(check.method)
+            if package:
+                try:
+                    details["parser_version"] = f"{package} {version(package)}"
+                except PackageNotFoundError:
+                    details["parser_version"] = None
+            elif check.method == "_validate_zip":
+                details["parser_version"] = f"zipfile (Python {platform.python_version()})"
+            return details
+        return {
+            "both_valid": self.both_valid, "validation_claim": self.validation_claim,
+            "validation_a": describe(self.validation_a), "validation_b": describe(self.validation_b),
+            "runtime_evaluation": "not_run",
+        }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -160,6 +189,8 @@ class Constructor:
                 result.data,
                 spec_a.validator or fmt_a,
                 spec_b.validator or fmt_b,
+                expected_a=spec_a.name,
+                expected_b=spec_b.name,
             )
 
         return PolyglotResult(

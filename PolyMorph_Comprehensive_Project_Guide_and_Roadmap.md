@@ -37,9 +37,9 @@ flowchart TD
         J --> M["Tier 3: Cloud-Native Lab<br/>(Local S3 Mock & Worker Differential)"]
     end
 
-    subgraph DEFENSE["4. Defense & Forensics (Phase 3 & 5)"]
-        I -.-> N["Structural Anomaly Detector<br/>(Slack & Multi-Magic Detection)"]
-        I -.-> O["In-Memory Re-Rasterization<br/>(Normalizing Sanitizer)"]
+    subgraph DEFENSE["4. Defense & Detection (local, on demand)"]
+        I -.-> N["Image and ZIP directory checks<br/>PNG boundary analysis"]
+        I -.-> O["Pixel-only PNG copy<br/>Reinspection and RGBA comparison"]
         N --> P["PolyMorph Studio Cyber Range<br/>(Integrated Web Interface)"]
         O --> P
     end
@@ -283,9 +283,9 @@ To maintain strict academic integrity, the fundamental boundaries and failure mo
 1. **The Mutual Prepend Constraint (Hard Boundary):**
    * Two formats that *both* require their magic bytes to reside strictly at byte index 0 (offset 0) **cannot** be combined via append or prepend.
    * *Example:* A pure JPEG (`0xFFD8`) and a pure PNG (`0x89504E47`) cannot be merged by linear concatenation. One cannot prepend the other without corrupting the host's magic header.
-2. **Defeat via Re-Rasterization (Sanitization Vulnerability):**
-   * If a target server processes an uploaded image using an active image processing library that **decodes the bitmap to raw pixel memory and re-encodes it** (e.g., using `PIL.Image.open(f).save(out)`), **all injected comments, metadata chunks, and EOF slack space are stripped completely**.
-   * PolyMorph polyglots survive storage, caching, and transmission, but do *not* survive active re-compression/normalization pipelines.
+2. **Image normalisation and retesting**
+   * Studio can decode a supported single-frame image, discard metadata and create a new PNG from decoded RGBA pixels.
+   * Recheck the derivative separately. Equality of decoded RGBA values does not guarantee identical display in every viewer or removal of every possible secondary interpretation.
 3. **MIME Sniffing Browser Dependencies:**
    * PNG+HTML polyglots depend on either:
      a) The server omitting `X-Content-Type-Options: nosniff`.
@@ -321,17 +321,17 @@ flowchart TD
         P4_4["Automated Strategy Suggestion Engine"]
     end
 
-    subgraph PHASE3["PHASE 3: Defensive Engine (NEXT IMMEDIATE STEP ⏳)"]
-        P3_1["Structural Anomaly Detector<br/>(Slack space & multi-magic detector)"]
-        P3_2["Normalizing Sanitizer<br/>(In-memory re-rasterization engine)"]
-        P3_3["Dual-Consumer Discrepancy Analyzer"]
+    subgraph PHASE3["PHASE 3: Local defensive checks"]
+        P3_1["PNG chunk and trailer checks"]
+        P3_2["PNG reconstruction and pixel comparison"]
+        P3_3["Raster and ZIP directory comparison"]
     end
 
     subgraph PHASE5["PHASE 5: PolyMorph Studio Cyber Range (FINAL STAGE 🎯)"]
-        P5_1["Unified Cyber Range Web UI<br/>(FastAPI Backend + React Frontend)"]
-        P5_2["Tab 1: Target Recon & Polyglot Crafter"]
-        P5_3["Tab 2: Simulation Cyber Range & Live Firing"]
-        P5_4["Tab 3: Forensics & Defense Sandbox"]
+        P5_1["Studio UI: FastAPI and JavaScript"]
+        P5_2["Tabs 1 and 2: Recon, Synthesizer and findings export"]
+        P5_3["Tab 3: Simulation Cyber Range"]
+        P5_4["Tab 4: Defense & Detection"]
     end
 
     PHASE1 --> PHASE2
@@ -355,4 +355,4 @@ When presenting this work to your project guide or evaluation committee, structu
 1. **The Scientific Problem:** *“We are demonstrating that perimeter file validation using extensions and magic bytes is fundamentally broken because modern distributed architectures parse the exact same file using different consumer models.”*
 2. **Our Innovation:** *“Instead of crafting manual, fragile exploits, PolyMorph establishes formal parsing contracts for file formats, automates offset calculation and checksum preservation, and matches them to discovered vulnerabilities using our passive reconnaissance scanner.”*
 3. **The Empirical Record:** *“The dated local harness record contains five control-bypass outcomes across three intentionally vulnerable tiers. These are reproducible laboratory observations, not a 100% production-exploitability claim. Construction, parser acceptance, application acceptance, downstream interpretation, and impact are reported as separate evidence stages.”*
-4. **The Academic Honesty (Defense & Limitations):** *“Polyglots cannot defy physics—formats requiring offset-zero magic bytes cannot be prepended, and active bitmap re-rasterization completely destroys injected slack space. This exact limitation serves as the blueprint for our Phase 3 defensive engine.”*
+4. **Defense and limitations** — Report what each parser accepted, whether normalisation preserved decoded pixels, and whether the application made an independently observed decision. Keep staging, acceptance, interpretation and impact separate.

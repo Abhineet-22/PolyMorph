@@ -217,13 +217,21 @@ def build_benign_php_marker(marker: str = "PolyMorph PHP Verification") -> bytes
     return f"<?php echo 'POLYMORPH_VERIFY:{safe}_' . phpversion(); ?>\n".encode("utf-8")
 
 
+def _write_fixture_entry(archive: zipfile.ZipFile, name: str, text: str) -> None:
+    """Keep local clock and OS differences out of generated fixture metadata."""
+    info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+    info.create_system = 3
+    info.external_attr = 0o100644 << 16
+    archive.writestr(info, text, compress_type=zipfile.ZIP_DEFLATED)
+
+
 def build_minimal_zip(entry_name: str = "polymorph_verify.txt", marker: str = "PolyMorph Verification") -> bytes:
     """Build a valid ZIP archive in memory containing a safe verification text entry."""
     safe_name = sanitize_entry_name(entry_name, default="polymorph_verify.txt")
     safe_msg = sanitize_marker(marker, default="PolyMorph Verification", max_len=120)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(safe_name, f"POLYMORPH_VERIFY: {safe_msg}\n")
+        _write_fixture_entry(zf, safe_name, f"POLYMORPH_VERIFY: {safe_msg}\n")
     return buf.getvalue()
 
 
@@ -233,8 +241,8 @@ def build_minimal_jar(entry_name: str = "polymorph_verify.txt", marker: str = "P
     safe_msg = sanitize_marker(marker, default="PolyMorph Verification", max_len=120)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nCreated-By: PolyMorph\n")
-        zf.writestr(safe_name, f"POLYMORPH_VERIFY: {safe_msg}\n")
+        _write_fixture_entry(zf, "META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nCreated-By: PolyMorph\n")
+        _write_fixture_entry(zf, safe_name, f"POLYMORPH_VERIFY: {safe_msg}\n")
     return buf.getvalue()
 
 
@@ -266,10 +274,10 @@ def build_minimal_docx(entry_name: str = "polymorph_verify.txt", marker: str = "
     )
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", content_types)
-        zf.writestr("_rels/.rels", rels)
-        zf.writestr("word/document.xml", doc_xml)
-        zf.writestr(safe_name, f"POLYMORPH_VERIFY: {safe_msg}\n")
+        _write_fixture_entry(zf, "[Content_Types].xml", content_types)
+        _write_fixture_entry(zf, "_rels/.rels", rels)
+        _write_fixture_entry(zf, "word/document.xml", doc_xml)
+        _write_fixture_entry(zf, safe_name, f"POLYMORPH_VERIFY: {safe_msg}\n")
     return buf.getvalue()
 
 
