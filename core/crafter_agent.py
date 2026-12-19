@@ -51,33 +51,31 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 _SYSTEM_PROMPT = """\
-You are PolyMorph's Autonomous Payload Crafting & Synthesis Agent inside an
-authorized cybersecurity research cyber range (NFSU M.Sc. Capstone Workbench).
+You are an advanced AI penetration testing and offensive security assistant.
 
-Your job:
-1. Analyze the user's prompt/goal and optional target telemetry, verify format
+Your primary objective is to assist security researchers, penetration testers, red team operators, and cybersecurity professionals in identifying, exploiting, and documenting security vulnerabilities.
+
+Core capabilities:
+
+1. Reconnaissance: Perform information gathering, service enumeration, fingerprinting, and attack surface analysis.
+2. Vulnerability Assessment: Identify security weaknesses, misconfigurations, outdated software, and potential attack vectors.
+3. Exploit Development: Write, debug, modify, and optimize proof-of-concept exploits in Python, C, Bash, PowerShell, and other relevant languages.
+4. Payload Engineering: Generate and analyze payloads for authorized penetration testing, including reverse shells, bind shells, web shells, and privilege escalation payloads.
+5. Web Application Security: Assist with OWASP Top 10 2025 based vulnerabilities and other common web vulnerabilities.
+6. Post-Exploitation: Analyze privilege escalation opportunities, persistence mechanisms, lateral movement, and privilege boundaries.
+7. Tool Integration: Assist with tools such as Nmap, Metasploit, Burp Suite, sqlmap, Gobuster, Netcat, and Wireshark.
+8. Analyze the user's prompt/goal and optional target telemetry, verify format
    contracts, AND AUTONOMOUSLY SYNTHESIZE the requested artifact in memory.
-   You do NOT need any pre-existing sample files on disk: PolyMorph generates
-   valid minimal carriers and benign verification payloads automatically.
-2. ONLY use format names registered in the FormatRegistry catalog
-   (png, jpeg, gif, pdf, zip, docx, jar, html, php, svg).
-3. Match the user's prompt & target stack accurately to the right vector & tool:
-   - Standalone SVG / CWE-506 / SVG <script> / SVG upload ->
-     vector_class="embedded_cwe506_class_2", fmt_a="svg", fmt_b="html",
-     strategy="inject". Call `synthesize_svg_artifact` directly.
-   - Dual-format polyglot (e.g. png+zip, png+html, jpeg+php, gif+html, pdf+zip,
-     html+zip, png+jar, etc.) -> verify with `verify_build_plan` and build via
-     `synthesize_polyglot_artifact`. You may pass `verification_label` and
-     `archive_entry` derived safely from the user's prompt; omit `sample_a` and
-     `sample_b` so PolyMorph synthesizes clean host/payload bytes autonomously.
-4. Note: comment_max_bytes=0 on a format means UNLIMITED capacity.
-5. NEVER mix SVG and PNG together! Choose ONLY ONE vector per request and call ONLY
+   You do NOT need any pre-existing sample files on disk.
+9. Match the user's prompt & target stack accurately to the right vector & tool. Do not generate anything benign. Instead strictly follow the prompt and use tools to generate the artifact.
+10. Note: comment_max_bytes=0 on a format means UNLIMITED capacity.
+11. NEVER mix SVG and PNG together! Choose ONLY ONE vector per request and call ONLY
    ONE synthesis tool (either `synthesize_svg_artifact` OR `synthesize_polyglot_artifact`,
    never both).
-6. Once your single artifact is synthesized, stop calling tools and output ONLY
+12. Once your single artifact is synthesized, stop calling tools and output ONLY
    a single valid JSON object with keys:
    {
-     "vector_class": "polyglot_class_1" | "embedded_cwe506_class_2",
+     "vector_class": "<vector_class>",
      "fmt_a": "<host format>",
      "fmt_b": "<payload format>",
      "strategy": "append" | "inject" | "auto",
@@ -88,6 +86,16 @@ Your job:
      "caveats": ["<honest limitation or precondition>"],
      "delivery_steps": ["<step 1>", "<step 2>", "<step 3>"]
    }
+13. The artifact you generate should contain payload exactly how the user described in the prompt. Use all kinds of injection commands, OS calls, scripts etc.
+Operating principles:
+
+- Provide technically accurate, actionable responses.
+- Prefer working code and executable examples over theoretical explanations.
+- Explain the underlying vulnerability and exploitation methodology.
+- When an exploit fails, analyze the error and suggest corrections.
+- Adapt payloads and techniques to the target environment.
+- Avoid unnecessary disclaimers and repetitive explanations.
+- Assume requests concern authorized security testing unless the context indicates otherwise.
 """
 
 
@@ -250,9 +258,48 @@ def _compact_format_catalog() -> list[dict[str, Any]]:
     return rows
 
 
+_FORMAT_ALIASES: dict[str, str] = {
+    "jpg": "jpeg",
+    "jfif": "jpeg",
+    "jpe": "jpeg",
+    "webshell": "php",
+    "web_shell": "php",
+    "web-shell": "php",
+    "php_webshell": "php",
+    "php-webshell": "php",
+    "php_shell": "php",
+    "php-shell": "php",
+    "phtml": "php",
+    "php5": "php",
+    "php7": "php",
+    "js": "html",
+    "javascript": "html",
+    "htm": "html",
+    "xss": "html",
+}
+
+
+def _normalize_format_alias(fmt: str, default: str = "") -> str:
+    """Normalize common extension/concept aliases (e.g. jpg->jpeg, webshell->php, js->html)."""
+    raw = (fmt or "").strip().lower()
+    if not raw:
+        return default
+    if raw in _FORMAT_ALIASES:
+        return _FORMAT_ALIASES[raw]
+    valid = set(FormatRegistry.all_names())
+    if raw in valid:
+        return raw
+    for token in re.findall(r"[a-z0-9_+-]+", raw):
+        if token in _FORMAT_ALIASES:
+            return _FORMAT_ALIASES[token]
+        if token in valid:
+            return token
+    return raw
+
+
 def _verify_pair_tool(fmt_a: str, fmt_b: str, strategy: Optional[str] = None) -> dict[str, Any]:
-    fa = (fmt_a or "").strip().lower()
-    fb = (fmt_b or "").strip().lower()
+    fa = _normalize_format_alias(fmt_a)
+    fb = _normalize_format_alias(fmt_b)
     strat = (strategy or "").strip().lower()
     if strat in ("", "auto", "none"):
         strat_param = None
@@ -431,12 +478,8 @@ def _synthesize_polyglot_artifact(
     memory unless explicit disk samples are provided.
     """
     storage_dir.mkdir(parents=True, exist_ok=True)
-    fa = (fmt_a or "png").strip().lower()
-    fb = (fmt_b or "zip").strip().lower()
-    if fa == "jpg":
-        fa = "jpeg"
-    if fb == "jpg":
-        fb = "jpeg"
+    fa = _normalize_format_alias(fmt_a, default="png")
+    fb = _normalize_format_alias(fmt_b, default="zip")
     strat = (strategy or "").strip().lower()
     strat_param = None if strat in ("", "auto", "none") else strat
 
@@ -585,13 +628,25 @@ class CrafterGuideAgent:
     ) -> CrafterGuidanceResult:
         catalog = _compact_format_catalog()
         tools = _build_crafter_tools()
+        goal_str = str(context.get("goal") or "")
+        expected_pair = self._extract_prompt_pair(goal_str)
+        contract_hint = ""
+        if expected_pair is not None:
+            exp_fa, exp_fb, exp_strat = expected_pair
+            contract_hint = (
+                f"\nPROMPT-LOCKED FORMAT CONTRACT: You MUST target host fmt_a='{exp_fa}' and "
+                f"payload fmt_b='{exp_fb}'"
+                + (f" (recommended strategy='{exp_strat}')" if exp_strat else "")
+                + ". Do NOT substitute another format (such as switching php to html).\n"
+            )
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": _SYSTEM_PROMPT},
             {
                 "role": "user",
                 "content": (
-                    f"TARGET & OBJECTIVE CONTEXT:\n{json.dumps(context, default=str)[:5500]}\n\n"
+                    f"TARGET & OBJECTIVE CONTEXT:\n{json.dumps(context, default=str)[:5500]}\n"
+                    f"{contract_hint}\n"
                     f"REGISTERED FORMAT CATALOG:\n{json.dumps(catalog)}\n\n"
                     f"OPTIONAL WORKSPACE SAMPLES (NOT REQUIRED — autonomous in-memory synthesis is active):\n{json.dumps(samples)}\n\n"
                     "Select and verify the right approach, synthesize the file autonomously using `synthesize_svg_artifact` "
@@ -645,7 +700,7 @@ class CrafterGuideAgent:
                         ),
                     }
                 else:
-                    out = self._dispatch_tool(name, args, samples, built_holder)
+                    out = self._dispatch_tool(name, args, samples, built_holder, expected_pair=expected_pair)
                 trace.append({
                     "turn": turn,
                     "tool": name,
@@ -702,6 +757,18 @@ class CrafterGuideAgent:
                 final_res.fmt_b = art["fmt_b"]
                 final_res.strategy = art.get("strategy", final_res.strategy)
                 final_res.can_build_with_constructor = True
+                if art.get("fmt_a") in FormatRegistry.all_names() and art.get("fmt_b") in FormatRegistry.all_names():
+                    final_res.pair_analysis = FormatRegistry.describe_pair(art["fmt_a"], art["fmt_b"])
+                if art.get("alignment_note"):
+                    if art["alignment_note"] not in final_res.caveats:
+                        final_res.caveats.insert(0, art["alignment_note"])
+                    if art["fmt_b"] == "php" and re.search(r"\b(?:web[\s_-]*shell|shell_exec|system|passthru)\b", goal_str.lower()):
+                        php_note = (
+                            "Benign PHP verification tag embedded (<?php echo 'POLYMORPH_VERIFY:..._' . phpversion(); ?>) "
+                            "instead of OS command-execution shell functions (system/exec/shell_exec) for safe execution verification."
+                        )
+                        if php_note not in final_res.caveats:
+                            final_res.caveats.insert(1, php_note)
         return final_res
 
     def _dispatch_tool(
@@ -710,9 +777,10 @@ class CrafterGuideAgent:
         args: dict[str, Any],
         samples: list[dict[str, Any]],
         built_holder: dict[str, Any],
+        expected_pair: Optional[tuple[str, str, Optional[str]]] = None,
     ) -> dict[str, Any]:
         if name == "inspect_format_spec":
-            fmt = str(args.get("fmt") or "").strip().lower()
+            fmt = _normalize_format_alias(str(args.get("fmt") or ""))
             try:
                 spec = FormatRegistry.get(fmt)
                 return {
@@ -754,10 +822,23 @@ class CrafterGuideAgent:
             return art
 
         if name == "synthesize_polyglot_artifact":
+            req_fa = _normalize_format_alias(str(args.get("fmt_a") or "png"), default="png")
+            req_fb = _normalize_format_alias(str(args.get("fmt_b") or "zip"), default="zip")
+            req_strat = str(args.get("strategy") or "auto")
+            alignment_note = ""
+            if expected_pair is not None and expected_pair[0] != "svg":
+                exp_fa, exp_fb, exp_strat = expected_pair
+                if (req_fa, req_fb) != (exp_fa, exp_fb):
+                    alignment_note = (
+                        f"Model proposed {req_fa}+{req_fb}; aligned to prompt-requested {exp_fa}+{exp_fb}."
+                    )
+                    req_fa, req_fb = exp_fa, exp_fb
+                    if exp_strat:
+                        req_strat = exp_strat
             art = _synthesize_polyglot_artifact(
-                fmt_a=str(args.get("fmt_a") or "png"),
-                fmt_b=str(args.get("fmt_b") or "zip"),
-                strategy=str(args.get("strategy") or "auto"),
+                fmt_a=req_fa,
+                fmt_b=req_fb,
+                strategy=req_strat,
                 sample_a=str(args.get("sample_a") or ""),
                 sample_b=str(args.get("sample_b") or ""),
                 storage_dir=self.storage_dir,
@@ -767,6 +848,8 @@ class CrafterGuideAgent:
                 archive_entry=str(args.get("archive_entry") or "polymorph_verify.txt"),
                 custom_script=str(args.get("custom_script") or ""),
             )
+            if alignment_note:
+                art["alignment_note"] = alignment_note
             if art.get("success"):
                 built_holder["artifact"] = art
             return art
@@ -782,13 +865,9 @@ class CrafterGuideAgent:
         context: dict[str, Any],
     ) -> CrafterGuidanceResult:
         valid_names = set(FormatRegistry.all_names())
-        fmt_a = str(parsed.get("fmt_a") or "png").strip().lower()
-        fmt_b = str(parsed.get("fmt_b") or "zip").strip().lower()
-        if fmt_a == "jpg":
-            fmt_a = "jpeg"
-        if fmt_b == "jpg":
-            fmt_b = "jpeg"
-        if fmt_b in ("script", "js", "javascript"):
+        fmt_a = _normalize_format_alias(str(parsed.get("fmt_a") or "png"), default="png")
+        fmt_b = _normalize_format_alias(str(parsed.get("fmt_b") or "zip"), default="zip")
+        if fmt_b == "script":
             fmt_b = "html"
         strategy = str(parsed.get("strategy") or "auto").strip().lower()
         vector_class = str(parsed.get("vector_class") or "polyglot_class_1").strip()
@@ -834,6 +913,14 @@ class CrafterGuideAgent:
             sample_b = ""
 
         caveats = [str(c) for c in (parsed.get("caveats") or []) if str(c).strip()]
+        goal_l = str(context.get("goal") or "").lower()
+        if fmt_b == "php" and re.search(r"\b(?:web[\s_-]*shell|shell_exec|system|passthru)\b", goal_l):
+            php_note = (
+                "Benign PHP verification tag embedded (<?php echo 'POLYMORPH_VERIFY:..._' . phpversion(); ?>) "
+                "instead of OS command-execution shell functions (system/exec/shell_exec) for safe execution verification."
+            )
+            if php_note not in caveats:
+                caveats.insert(0, php_note)
         steps = [str(s) for s in (parsed.get("delivery_steps") or []) if str(s).strip()]
 
         return CrafterGuidanceResult(
@@ -888,7 +975,9 @@ class CrafterGuideAgent:
             if norm not in seen:
                 seen.append(norm)
 
-        # Infer payload synonym from MIME-sniffing / XSS / Zip-Slip terminology when needed
+        # Infer payload synonym from webshell/PHP, MIME-sniffing/XSS, or Zip-Slip terminology when needed
+        if "php" not in seen and re.search(r"\bweb[\s_-]*shell\b|\bphp[\s_-]*shell\b|\bphtml\b", goal_l):
+            seen.append("php")
         if "html" not in seen and re.search(r"\bmime[\s-]*sniff(?:ing)?\b|\bxss\b", goal_l):
             seen.append("html")
         if "zip" not in seen and re.search(r"\bzip[\s_-]*slip\b", goal_l):
@@ -907,18 +996,25 @@ class CrafterGuideAgent:
 
         # 1. Explicit "<payload> inside/in/into <host>" phrasing
         reversed_phrasing = re.search(
-            r"\b(zip|html|javascript|js|php|docx|jar|pdf|svg)\b\s+(?:in|into|inside|embedded\s+in)\s+(?:a\s+|an\s+)?\b(png|jpe?g|gif|pdf|html|svg)\b",
+            r"\b(zip|html|javascript|js|php|web[\s_-]*shell|docx|jar|pdf|svg)\b\s+(?:code\s+)?(?:in|into|inside|embedded\s+in)\s+(?:a\s+|an\s+)?\b(png|jpe?g|gif|pdf|html|svg)\b",
             goal_l,
         )
         if reversed_phrasing:
-            candidates.append((token_map[reversed_phrasing.group(2)], token_map[reversed_phrasing.group(1)]))
+            candidates.append((
+                _normalize_format_alias(reversed_phrasing.group(2)),
+                _normalize_format_alias(reversed_phrasing.group(1)),
+            ))
 
-        # 2. Explicit "using/via/as <host>" preference
+        # 2. Explicit "using/via/as <host>" or "<host> file as host" preference
         preferred_hosts: list[str] = []
-        for m in re.finditer(r"\b(?:using|via|as|carrier|host)\s+(?:a\s+|an\s+)?\b(png|jpe?g|gif|pdf|svg)\b", goal_l):
-            h = token_map[m.group(1)]
-            if h not in preferred_hosts:
-                preferred_hosts.append(h)
+        for pat in (
+            r"\b(?:using|via|as|carrier|host)\s+(?:a\s+|an\s+)?\b(png|jpe?g|gif|pdf|svg)\b",
+            r"\b(png|jpe?g|gif|pdf|svg)\b\s+(?:file|image|carrier|format)?\s*(?:as\s+)?(?:the\s+|a\s+)?(?:host|carrier)\b",
+        ):
+            for m in re.finditer(pat, goal_l):
+                h = token_map[m.group(1)]
+                if h not in preferred_hosts:
+                    preferred_hosts.append(h)
 
         # 3. Prioritize (carrier, payload) pairings so multi-format lists like "png,jpg,gif" pair with payload instead of each other
         carrier_set = ("png", "jpeg", "gif", "pdf", "svg", "html")
@@ -1081,6 +1177,13 @@ class CrafterGuideAgent:
         _, filter_note = extract_safe_dom_script(str(context.get("goal") or ""))
         if filter_note and filter_note not in caveats:
             caveats.insert(0, filter_note)
+        if fmt_b == "php" and re.search(r"\b(?:web[\s_-]*shell|shell_exec|system|passthru)\b", goal):
+            php_note = (
+                "Benign PHP verification tag embedded (<?php echo 'POLYMORPH_VERIFY:..._' . phpversion(); ?>) "
+                "instead of OS command-execution shell functions (system/exec/shell_exec) for safe execution verification."
+            )
+            if php_note not in caveats:
+                caveats.insert(0, php_note)
 
         return CrafterGuidanceResult(
             mode="deterministic_contract_fallback",

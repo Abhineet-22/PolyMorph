@@ -552,6 +552,13 @@ def probe(
               help="Skip probing well-known discovery paths.")
 @click.option("--no-verify", is_flag=True, default=False,
               help="Disable TLS verification (defaults to certifi CA bundle).")
+@click.option("--auth-mode", default="auto", show_default=True,
+              type=click.Choice(["auto", "none", "form", "json_api", "cookie_header"], case_sensitive=False),
+              help="Authentication strategy before crawling.")
+@click.option("--login-url", default=None, help="Optional login path or same-origin URL.")
+@click.option("--username",  default=None, help="Username/email for authenticated recon.")
+@click.option("--password",  default=None, help="Password for authenticated recon.")
+@click.option("--cookie", "auth_cookies", default=None, help="Cookie header string (e.g. 'security=low; PHPSESSID=...').")
 def scan(
     url: str,
     depth: int,
@@ -560,6 +567,11 @@ def scan(
     out: Path | None,
     no_probe: bool,
     no_verify: bool,
+    auth_mode: str,
+    login_url: str | None,
+    username: str | None,
+    password: str | None,
+    auth_cookies: str | None,
 ) -> None:
     """
     Passive web reconnaissance: fingerprint, map, and recommend polyglot strategies.
@@ -585,6 +597,11 @@ def scan(
         timeout=timeout,
         probe_common_paths=not no_probe,
         verify_tls=not no_verify,
+        auth_mode=auth_mode.lower(),
+        login_url=login_url,
+        username=username,
+        password=password,
+        auth_cookies=auth_cookies,
     )
     scanner = TargetScanner(opts)
 
@@ -599,6 +616,10 @@ def scan(
     hdr.add_row("Scan time (UTC)", report.scan_time_utc)
     hdr.add_row("Duration",        f"{report.duration_seconds}s")
     hdr.add_row("Pages crawled",   str(report.pages_crawled))
+    if getattr(report, "auth_summary", None) and report.auth_summary.get("attempted"):
+        auth_s = report.auth_summary
+        status_lbl = "Authenticated" if auth_s.get("authenticated") else "Failed"
+        hdr.add_row("Authentication", f"{status_lbl} ({auth_s.get('mode', 'auto')})")
     console.print(hdr)
 
     # ── Server info ───────────────────────────────────────────────────────────

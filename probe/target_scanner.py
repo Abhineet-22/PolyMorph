@@ -184,6 +184,7 @@ class PageInfo:
     crawl_depth:      int = 0
     error:            str = ""
     set_cookies:      list[str] = field(default_factory=list)
+    final_url:        str = ""
 
 
 @dataclass
@@ -214,6 +215,7 @@ class ScanReport:
     database_signals:      list[DatabaseSignal]     = field(default_factory=list)
     infrastructure_summary: dict                    = field(default_factory=dict)
     session_cookies:       list[dict]               = field(default_factory=list)
+    auth_summary:          dict                     = field(default_factory=dict)
     error:               str = ""
 
     # ── Serialisation ──────────────────────────────────────────────────────────
@@ -252,6 +254,12 @@ class ScanOptions:
     verify_tls:         bool | str = True # verify TLS with certifi CA bundle by default
     ca_bundle:          Optional[str] = None # custom CA certificate bundle if specified
     cancel_event:       Optional[object] = None # cooperative threading.Event for scan cancellation
+    auth_mode:          str = "auto"            # auto | none | form | json_api | cookie_header
+    login_url:          Optional[str] = None    # optional login path or full URL
+    username:           Optional[str] = None    # optional credential username/email
+    password:           Optional[str] = None    # optional credential password (never logged/echoed)
+    auth_cookies:       Optional[str] = None    # optional Cookie header string (e.g. "PHPSESSID=...; security=low")
+    auth_headers:       Optional[dict[str, str]] = None  # optional extra headers (e.g. {"Authorization": "Bearer ..."})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -265,6 +273,7 @@ DISCOVERY_PATHS: list[str] = [
     "/wp-login.php", "/wp-content", "/wp-includes",
     "/phpMyAdmin", "/phpmyadmin", "/adminer.php", "/adminer",
     "/django-admin", "/login", "/login.php", "/login.jsp", "/signin", "/dashboard", "/portal", "/panel",
+    "/setup.php", "/security.php", "/rest/user/login", "/rest/admin/application-version", "/ftp", "/assets",
     # API surfaces
     "/api", "/api/v1", "/api/v2", "/graphql", "/swagger", "/swagger/index.html",
     "/swagger-ui.html", "/openapi.json", "/api-docs", "/v2/api-docs", "/v3/api-docs", "/docs", "/redoc",
@@ -364,6 +373,26 @@ class TargetScanner:
         agent_trace:           list[dict] = []
         agent_info:            dict       = {}
         probed_origins: set[str] = {origin}
+        requeued_auth_urls: set[str] = set()
+        pending_probe_urls: list[str] = []
+        self._auth_attempts = 0
+        auth_summary, _auth_cookie_events = self._authenticate_session(url, origin)
+
+        seed_path = urlparse(url).path or "/"
+        is_seed_file_or_login = (
+            self._is_login_path(seed_path)
+            or bool(re.search(r"\.(?:php|html?|jsp|aspx?|do|action)$", seed_path, re.IGNORECASE))
+        )
+        probe_base = origin if (is_seed_file_or_login or url == origin) else url
+
+        if auth_summary.get("authenticated") and is_seed_file_or_login:
+            landing_u = str(auth_summary.get("landing_url") or "").rstrip("/")
+            if landing_u and landing_u != url and self._origin(landing_u) == origin:
+                queue.appendleft((landing_u, 0))
+                url_sources.setdefault(landing_u, "auth_landing")
+            if origin != url and origin != landing_u:
+                queue.appendleft((origin, 0))
+                url_sources.setdefault(origin, "origin_seed")
 
         def _ingest_probe_results(
             probe_results: list[tuple[list[TechEvidence], list[str], list[DiscoveredEndpoint]]]
@@ -375,26 +404,28 @@ class TargetScanner:
                     if dep.url not in discovered_map:
                         discovered_map[dep.url] = dep
                     url_sources.setdefault(dep.url, dep.source)
+                    if auth_summary.get("authenticated") and self._is_logout_url(dep.url):
+                        continue
                     ct_l = dep.content_type.lower()
                     if dep.status_code in (200, 201) and (
                         "html" in ct_l or "json" in ct_l or ct_l == "" or dep.url.endswith((".php", ".asp", ".aspx", ".jsp", "/"))
                     ):
                         if dep.url not in visited:
-                            queue.append((dep.url, 1))
+                            pending_probe_urls.append(dep.url)
 
         # ── 0. Pre-crawl seeding: robots.txt, sitemap.xml & SecLists / Ollama fuzzing ─
         if self.opts.fuzz_directories:
-            robots_paths, sitemap_urls = self._parse_robots_txt(url, origin)
+            robots_paths, sitemap_urls = self._parse_robots_txt(probe_base, origin)
             for r_url in robots_paths:
                 discovered_map.setdefault(
                     r_url, DiscoveredEndpoint(url=r_url, source="robots.txt", notes="Listed in robots.txt")
                 )
                 url_sources.setdefault(r_url, "robots.txt")
                 if r_url not in visited:
-                    queue.append((r_url, 1))
+                    pending_probe_urls.append(r_url)
 
             if not sitemap_urls:
-                sitemap_urls = [f"{url}/sitemap.xml"]
+                sitemap_urls = [f"{probe_base}/sitemap.xml"]
             for sm_url in sitemap_urls[:5]:
                 for sm_entry in self._parse_sitemap_xml(sm_url, origin):
                     discovered_map.setdefault(
@@ -402,7 +433,7 @@ class TargetScanner:
                     )
                     url_sources.setdefault(sm_entry, "sitemap.xml")
                     if sm_entry not in visited:
-                        queue.append((sm_entry, 1))
+                        pending_probe_urls.append(sm_entry)
 
         if self.opts.probe_common_paths:
             from .seclists_tools import SecListsWorkspace, grab_banner_and_os
@@ -418,7 +449,7 @@ class TargetScanner:
                     timeout=self.opts.probe_timeout,
                     cancel_event=self.opts.cancel_event,
                 )
-                agent_res = orch.run(url, probe_workers=self.opts.probe_workers)
+                agent_res = orch.run(probe_base, probe_workers=self.opts.probe_workers)
                 discovered_subdomains = agent_res.discovered_subdomains
                 host_profiles = agent_res.host_profiles
                 agent_trace = agent_res.agent_trace
@@ -455,38 +486,53 @@ class TargetScanner:
                     h_status = int(hit.get("status_code", 0))
                     h_ct = str(hit.get("content_type", ""))
                     h_src = str(hit.get("source", "dir_fuzz"))
+                    h_gated = bool(hit.get("auth_gated"))
                     discovered_map[h_url] = DiscoveredEndpoint(
                         url=h_url,
                         status_code=h_status,
                         content_type=h_ct,
                         source=h_src,
-                        notes=f"HTTP {h_status}",
+                        notes=f"HTTP {h_status}" + (" (auth-gated)" if h_gated else ""),
                     )
                     url_sources.setdefault(h_url, h_src)
-                    evidence_accumulator.extend(self._match_path_signatures(h_url))
-                    if self._is_exposure_path(h_url):
-                        exposed_paths.append(f"{h_url} [{h_status}]")
-                    if h_status in (200, 201) and (
+                    if not h_gated:
+                        evidence_accumulator.extend(self._match_path_signatures(h_url))
+                        if self._is_exposure_path(h_url) and h_status not in (301, 302, 303, 307, 308, 401, 403):
+                            exposed_paths.append(f"{h_url} [{h_status}]")
+                    if auth_summary.get("authenticated") and self._is_logout_url(h_url):
+                        continue
+                    if not h_gated and h_status in (200, 201) and (
                         "html" in h_ct.lower() or "json" in h_ct.lower() or h_ct == "" or h_url.endswith((".php", ".asp", ".aspx", ".jsp", "/"))
                     ):
                         if h_url not in visited:
-                            queue.append((h_url, 1))
+                            pending_probe_urls.append(h_url)
 
             # Always run lightweight DISCOVERY_PATHS probe as well so API/upload/health
             # routes missing from a truncated SecLists wordlist are still discovered.
             if not self._is_cancelled():
-                _ingest_probe_results(self._probe_discovery_paths(url, origin))
+                _ingest_probe_results(self._probe_discovery_paths(probe_base, origin))
             if not host_profiles and not self._is_cancelled():
                 host_profiles = [
                     grab_banner_and_os(
-                        url, session=self._session, verify_tls=self._get_verify_target(), timeout=self.opts.probe_timeout
+                        probe_base, session=self._session, verify_tls=self._get_verify_target(), timeout=self.opts.probe_timeout
                     )
                 ]
 
         # ── BFS crawl (covers seed + robots.txt + sitemap.xml + fuzzed paths/subdomains) ─
-        while queue and len(crawled_pages) < self.opts.max_pages and not self._is_cancelled():
+        while (queue or pending_probe_urls) and len(crawled_pages) < self.opts.max_pages and not self._is_cancelled():
+            if pending_probe_urls and (not queue or queue[0][1] > 0):
+                for p_u in pending_probe_urls:
+                    if p_u not in visited:
+                        queue.append((p_u, 1))
+                pending_probe_urls.clear()
+            if not queue:
+                break
             current_url, depth = queue.popleft()
             if current_url in visited:
+                continue
+            if current_url.rstrip("/") == origin and origin in visited:
+                continue
+            if auth_summary.get("authenticated") and self._is_logout_url(current_url):
                 continue
             visited.add(current_url)
 
@@ -497,15 +543,45 @@ class TargetScanner:
                 continue
 
             current_origin = self._origin(current_url)
+            req_path = urlparse(current_url).path.rstrip("/") or "/"
+            fin_path = urlparse(page.final_url or current_url).path.rstrip("/") or "/"
+            redirected_to_login = bool(
+                page.redirect_chain
+                and self._is_login_path(fin_path)
+                and not self._is_login_path(req_path)
+            )
+            effective_status = 302 if redirected_to_login else page.status_code
 
-            if page.status_code not in (404, 410):
+            if redirected_to_login and (
+                self.opts.auth_mode != "none"
+                and self.opts.username
+                and self.opts.password is not None
+                and self._auth_attempts < 2
+                and current_url not in requeued_auth_urls
+            ):
+                gate_summary, gate_events = self._authenticate_session(
+                    page.final_url or current_url, current_origin
+                )
+                _auth_cookie_events.extend(gate_events)
+                if gate_summary.get("authenticated"):
+                    auth_summary = gate_summary
+                    requeued_auth_urls.add(current_url)
+                    visited.discard(current_url)
+                    queue.appendleft((current_url, depth))
+                    continue
+
+            if effective_status not in (404, 410):
                 src_label = url_sources.get(current_url, "crawl")
                 discovered_map[current_url] = DiscoveredEndpoint(
                     url=current_url,
-                    status_code=page.status_code,
+                    status_code=effective_status,
                     content_type=page.content_type.split(";")[0].strip(),
                     source=src_label,
-                    notes=f"depth={depth}",
+                    notes=(
+                        f"HTTP {effective_status} (auth-gated -> {fin_path})"
+                        if redirected_to_login
+                        else f"depth={depth}"
+                    ),
                 )
 
             # Collect server info from root page and merge interesting headers from live API origins
@@ -523,15 +599,16 @@ class TargetScanner:
                 hdr_evs = [ev for ev in hdr_evs if ev.category != "security_header_present"]
             evidence_accumulator.extend(hdr_evs)
 
-            # Evidence from URL path (only for non-404/410 responses)
+            # Evidence from URL path (only for non-404/410 responses; upload evidence requires 200/201)
             if page.status_code not in (404, 410):
-                evidence_accumulator.extend(
-                    self._match_path_signatures(current_url)
-                )
+                path_evs = self._match_path_signatures(current_url)
+                if effective_status not in (200, 201):
+                    path_evs = [ev for ev in path_evs if ev.category != "upload"]
+                evidence_accumulator.extend(path_evs)
 
             # Track high-exposure paths
-            if self._is_exposure_path(current_url) and page.status_code not in (404, 410):
-                exposed_paths.append(f"{current_url} [{page.status_code}]")
+            if self._is_exposure_path(current_url) and effective_status not in (301, 302, 303, 307, 308, 401, 403, 404, 410):
+                exposed_paths.append(f"{current_url} [{effective_status}]")
 
             # Evidence from response headers for database / persistence markers
             database_signals.extend(
@@ -576,7 +653,38 @@ class TargetScanner:
             if _BS4_OK and "html" in page.content_type:
                 html_body = self._fetch_body(current_url)
                 if html_body:
+                    if (
+                        not auth_summary.get("authenticated")
+                        and self.opts.auth_mode != "none"
+                        and self.opts.username
+                        and self.opts.password is not None
+                        and self._auth_attempts < 2
+                        and current_url not in requeued_auth_urls
+                        and self._extract_login_form_payload(html_body, page.final_url or current_url, self.opts.username, self.opts.password)
+                    ):
+                        gate_summary, gate_events = self._authenticate_session(
+                            page.final_url or current_url, current_origin
+                        )
+                        _auth_cookie_events.extend(gate_events)
+                        if gate_summary.get("authenticated"):
+                            auth_summary = gate_summary
+                            requeued_auth_urls.add(current_url)
+                            visited.discard(current_url)
+                            queue.appendleft((current_url, depth))
+                            continue
+
                     _html_bodies[current_url] = html_body
+                    if re.search(r"<title>\s*index of\s+/", html_body[:2048], re.IGNORECASE):
+                        inspection_endpoints.append(InspectionEndpoint(
+                            url=current_url,
+                            category="directory_listing",
+                            method="GET",
+                            source_page=current_url,
+                            enumeration_focus=[
+                                "Web server directory indexing enabled — inspect listed files for documentation, backups, or sensitive artifacts",
+                            ],
+                            notes="Open directory index detected (<title>Index of /...)",
+                        ))
                     # HTML evidence & observed DB signals
                     evidence_accumulator.extend(
                         self._match_html_signatures(html_body, current_url)
@@ -660,6 +768,8 @@ class TargetScanner:
                     if depth < self.opts.max_depth:
                         page.links_found = new_links
                         for link in new_links:
+                            if auth_summary.get("authenticated") and self._is_logout_url(link):
+                                continue
                             url_sources.setdefault(link, "crawl")
                             if link not in visited:
                                 queue.append((link, depth + 1))
@@ -703,39 +813,70 @@ class TargetScanner:
         # ── Ingress source correlation check ──────────────────────────────────
         has_upload_forms = len(upload_endpoints) > 0
         has_upload_api = any(ev.category == "upload" for ev in evidence_accumulator)
-        has_api_ingestion = False
-        has_param_reflection = False
+        api_ingestion_pages: set[str] = set()
+        upload_api_routes: set[str] = set()
+        has_archive_signals = False
+        archive_kw_re = re.compile(r"(?:adm-zip|zipfile|extractall|unzip|tarfile)", re.IGNORECASE)
         for p_url, html in _html_bodies.items():
             sig_info = self._analyze_script_signals(html, p_url)
             if sig_info["has_api_ingestion"]:
-                has_api_ingestion = True
-            if sig_info["has_param_reflection"]:
-                has_param_reflection = True
-            if has_api_ingestion and has_param_reflection:
-                break
-        has_ingress_sources = has_upload_forms or has_api_ingestion or has_param_reflection or has_upload_api
+                api_ingestion_pages.add(p_url)
+                for r in sig_info.get("upload_api_routes", []) or sig_info.get("explicit_api_routes", []):
+                    upload_api_routes.add(urljoin(p_url, str(r)))
+            if archive_kw_re.search(str(sig_info.get("script_lower", ""))):
+                has_archive_signals = True
+        for dep_url, dep in discovered_map.items():
+            if dep.status_code in (200, 201):
+                dep_path = urlparse(dep_url).path.lower()
+                if any(k in dep_path for k in ("/extracted", "/unzip", "/archive", "/extract")):
+                    has_archive_signals = True
+                    break
+        has_server_ingress = has_upload_forms or bool(api_ingestion_pages) or has_upload_api
 
         # ── Content processing surface analysis ───────────────────────────────
+        crawled_by_url = {p.url: p for p in crawled_pages if not p.error}
         for page_url, html_body in _html_bodies.items():
-            page_obj = next((p for p in crawled_pages if p.url == page_url), None)
+            page_obj = crawled_by_url.get(page_url)
             page_headers = page_obj.response_headers if page_obj else {}
-            content_surfaces.extend(
-                self._detect_content_surfaces(
-                    html_body, page_url, page_headers, self._origin(page_url), has_ingress=has_ingress_sources
-                )
+            raw_surfs = self._detect_content_surfaces(
+                html_body, page_url, page_headers, self._origin(page_url), has_ingress=has_server_ingress
             )
+            for surf in raw_surfs:
+                filtered = self._refine_surface_with_correlation(
+                    surface=surf,
+                    page_url=page_url,
+                    upload_endpoints=upload_endpoints,
+                    api_ingestion_pages=api_ingestion_pages,
+                    upload_api_routes=upload_api_routes,
+                    has_server_ingress=has_server_ingress,
+                    crawled_by_url=crawled_by_url,
+                )
+                if filtered is not None:
+                    content_surfaces.append(filtered)
+
         # Also check response headers of non-HTML endpoints (download, API)
         for page_obj in crawled_pages:
             if "html" not in page_obj.content_type and not page_obj.error:
-                content_surfaces.extend(
-                    self._detect_content_surfaces_from_headers(
-                        page_obj.url, page_obj.response_headers, has_ingress=has_ingress_sources
-                    )
+                raw_hdr_surfs = self._detect_content_surfaces_from_headers(
+                    page_obj.url, page_obj.response_headers, has_ingress=has_server_ingress
                 )
-        # Deduplicate surfaces by (category + evidence) and merge endpoints
+                for surf in raw_hdr_surfs:
+                    filtered = self._refine_surface_with_correlation(
+                        surface=surf,
+                        page_url=page_obj.url,
+                        upload_endpoints=upload_endpoints,
+                        api_ingestion_pages=api_ingestion_pages,
+                        upload_api_routes=upload_api_routes,
+                        has_server_ingress=has_server_ingress,
+                        crawled_by_url=crawled_by_url,
+                    )
+                    if filtered is not None:
+                        content_surfaces.append(filtered)
+
+        # Deduplicate surfaces by (category + exploitability + evidence) and merge endpoints
         seen_surfaces: dict[str, ContentSurface] = {}
         for s in content_surfaces:
-            key = s.category + s.evidence[:60]
+            key = f"{s.category}:{s.exploitability}:{s.evidence[:60]}"
             if key not in seen_surfaces:
                 seen_surfaces[key] = s
             else:
@@ -753,7 +894,13 @@ class TargetScanner:
         )
 
         # ── Session & cookie security posture ─────────────────────────────────
-        session_cookies = self._analyze_session_cookies(crawled_pages, inspection_endpoints)
+        session_cookies = self._analyze_session_cookies(
+            crawled_pages,
+            inspection_endpoints,
+            extra_cookie_events=_auth_cookie_events,
+            auth_summary=auth_summary,
+            session_cookies_jar=getattr(self._session, "cookies", None),
+        )
 
         # ── Database & backend infrastructure assessment ──────────────────────
         database_signals, infrastructure_summary = self._build_infrastructure_assessment(
@@ -772,8 +919,9 @@ class TargetScanner:
             content_surfaces,
             target_url=url,
             tech_evidence=evidence_accumulator,
-            has_ingress=has_ingress_sources,
+            has_ingress=has_server_ingress,
             include_latent=self.opts.include_latent_recommendations,
+            has_archive_signals=has_archive_signals,
         )
 
         duration = time.monotonic() - t0
@@ -801,6 +949,7 @@ class TargetScanner:
             database_signals=database_signals,
             infrastructure_summary=infrastructure_summary,
             session_cookies=session_cookies,
+            auth_summary=auth_summary,
             error="Scan cancelled by user." if self._is_cancelled() else "",
         )
 
@@ -817,6 +966,410 @@ class TargetScanner:
         if self.opts.verify_tls is True:
             return _CERTIFI_BUNDLE
         return self.opts.verify_tls
+
+    @staticmethod
+    def _parse_cookie_string(cookie_str: str) -> dict[str, str]:
+        """Parse a 'k1=v1; k2=v2' Cookie header string into a clean name->value map."""
+        out: dict[str, str] = {}
+        attr_skip = {"path", "domain", "expires", "max-age", "samesite", "httponly", "secure"}
+        for part in (cookie_str or "").split(";"):
+            part = part.strip()
+            if not part or "=" not in part:
+                continue
+            name, val = part.split("=", 1)
+            name = name.strip()
+            if not name or name.lower() in attr_skip:
+                continue
+            out[name] = val.strip()
+        return out
+
+    @staticmethod
+    def _is_login_path(path: str) -> bool:
+        """Return True if URL path looks like a login/signin endpoint."""
+        p = (path or "/").lower().rstrip("/") or "/"
+        login_exact = (
+            "/login", "/login.php", "/login.jsp", "/signin", "/sign-in",
+            "/auth", "/auth/login", "/rest/user/login", "/api/auth/login",
+            "/api/login", "/wp-login.php",
+        )
+        return p in login_exact or p.endswith(login_exact)
+
+    @staticmethod
+    def _is_logout_url(url_str: str) -> bool:
+        """Return True if URL path points to a logout/signoff route that would end an auth session."""
+        p = urlparse(url_str).path.lower()
+        return bool(re.search(r"/(?:logout|log[-_]?out|sign[-_]?off|sign[-_]?out)(?:\.[a-z0-9]+)?(?:$|[/?#])", p))
+
+    def _cookie_snapshot(self) -> dict[str, str]:
+        """Snapshot current session cookie name->value pairs safely."""
+        snap: dict[str, str] = {}
+        try:
+            for c in getattr(self._session, "cookies", []) or []:
+                name = getattr(c, "name", None)
+                if name:
+                    snap[str(name)] = str(getattr(c, "value", "") or "")
+        except Exception:
+            pass
+        return snap
+
+    def _apply_cookie_overrides(self, cookies: dict[str, str], hostname: str, skip_keys: Optional[set[str]] = None) -> None:
+        """Set explicit cookie overrides onto self._session.cookies."""
+        if not cookies:
+            return
+        jar = getattr(self._session, "cookies", None)
+        if jar is None or not hasattr(jar, "set"):
+            return
+        for k, v in cookies.items():
+            if skip_keys and k.lower() in skip_keys:
+                continue
+            try:
+                if hostname:
+                    jar.set(k, v, domain=hostname, path="/")
+                else:
+                    jar.set(k, v, path="/")
+            except Exception:
+                try:
+                    jar.set(k, v)
+                except Exception:
+                    pass
+
+    def _extract_cookies_from_response_chain(self, resp: object) -> list[str]:
+        """Collect all Set-Cookie header lines across redirect history and final response."""
+        collected: list[str] = []
+        seen: set[str] = set()
+        chain = list(getattr(resp, "history", None) or []) + [resp]
+        for item in chain:
+            hdrs = getattr(item, "headers", None) or {}
+            hdrs_lc = {str(k).lower(): str(v) for k, v in hdrs.items()}
+            for sc in self._extract_raw_set_cookies(item, hdrs_lc):
+                if sc not in seen:
+                    seen.add(sc)
+                    collected.append(sc)
+        return collected
+
+    @staticmethod
+    def _extract_login_form_payload(
+        html: str, page_url: str, username: str, password: str
+    ) -> Optional[tuple[str, dict[str, str]]]:
+        """Locate a password-bearing HTML form and construct a submission payload preserving CSRF hidden tokens."""
+        if not _BS4_OK or not html:
+            return None
+        try:
+            soup = BeautifulSoup(html, "html.parser")
+            for form in soup.find_all("form"):
+                pw_inputs = [
+                    inp for inp in form.find_all("input")
+                    if (inp.get("type") or "").strip().lower() == "password"
+                ]
+                if not pw_inputs:
+                    continue
+                action = (form.get("action") or "").strip()
+                post_url = urljoin(page_url, action) if action else page_url
+                payload: dict[str, str] = {}
+                user_assigned = False
+                text_candidates: list[str] = []
+                submit_added = False
+                for inp in form.find_all("input"):
+                    name = (inp.get("name") or "").strip()
+                    if not name:
+                        continue
+                    itype = (inp.get("type") or "text").strip().lower()
+                    if itype in ("reset", "button", "image", "file"):
+                        continue
+                    if itype == "password":
+                        payload[name] = password
+                    elif itype == "submit":
+                        if not submit_added:
+                            payload[name] = inp.get("value") or "Login"
+                            submit_added = True
+                    elif itype in ("checkbox", "radio"):
+                        if inp.has_attr("checked"):
+                            payload[name] = inp.get("value") or "on"
+                    elif itype in ("text", "email", "tel"):
+                        low_n = name.lower()
+                        if not user_assigned and any(tok in low_n for tok in ("user", "email", "mail", "login", "uid", "account", "uname", "name")):
+                            payload[name] = username
+                            user_assigned = True
+                        else:
+                            text_candidates.append(name)
+                            if inp.get("value") is not None:
+                                payload[name] = str(inp.get("value"))
+                    else:
+                        # Hidden / CSRF / static fields
+                        payload[name] = str(inp.get("value") or "")
+                if not user_assigned and text_candidates:
+                    payload[text_candidates[0]] = username
+                    user_assigned = True
+                if not submit_added:
+                    for btn in form.find_all("button"):
+                        bname = (btn.get("name") or "").strip()
+                        btype = (btn.get("type") or "submit").strip().lower()
+                        if bname and btype == "submit":
+                            payload[bname] = btn.get("value") or "Login"
+                            break
+                if any((inp.get("name") or "").strip() in payload for inp in pw_inputs):
+                    return (post_url, payload)
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _extract_token_from_json(data: object) -> str:
+        """Extract a JWT/Bearer token from common JSON login response shapes."""
+        if not isinstance(data, dict):
+            return ""
+        token_keys = ("token", "access_token", "jwt", "id_token", "auth_token")
+        for k in token_keys:
+            val = data.get(k)
+            if isinstance(val, str) and len(val) >= 12:
+                return val
+        for sub_key in ("authentication", "data", "result", "user"):
+            sub = data.get(sub_key)
+            if isinstance(sub, dict):
+                for k in token_keys:
+                    val = sub.get(k)
+                    if isinstance(val, str) and len(val) >= 12:
+                        return val
+        return ""
+
+    def _authenticate_session(
+        self, target_url: str, origin: str
+    ) -> tuple[dict, list[tuple[str, list[str], bool]]]:
+        """
+        Establish an authenticated HTTP session before discovery/crawling when credentials,
+        cookies, or auth headers are provided. Never returns raw secrets in summary output.
+        """
+        mode_req = (self.opts.auth_mode or "auto").strip().lower()
+        has_creds = bool(self.opts.username and self.opts.password is not None)
+        has_cookies = bool((self.opts.auth_cookies or "").strip())
+        has_headers = bool(self.opts.auth_headers)
+
+        summary: dict = {
+            "attempted": False,
+            "authenticated": False,
+            "mode": "none",
+            "login_url": "",
+            "session_rotated": None,
+            "identity": "",
+            "cookie_header_applied": False,
+            "headers_applied": [],
+            "notes": [],
+        }
+        cookie_events: list[tuple[str, list[str], bool]] = []
+
+        if mode_req == "none" or (not has_creds and not has_cookies and not has_headers):
+            return summary, cookie_events
+
+        self._auth_attempts = getattr(self, "_auth_attempts", 0) + 1
+        summary["attempted"] = True
+        parsed_origin = urlparse(origin)
+        target_netloc = parsed_origin.netloc.lower()
+        hostname = parsed_origin.hostname or ""
+        session_tokens = ("jsessionid", "phpsessid", "asp.net_sessionid", "session", "sid", "auth", "token")
+
+        if has_headers and isinstance(self.opts.auth_headers, dict):
+            applied_names: list[str] = []
+            for hk, hv in self.opts.auth_headers.items():
+                hk_s = str(hk).strip()
+                if hk_s and hv is not None:
+                    self._session.headers[hk_s] = str(hv)
+                    applied_names.append(hk_s)
+            if applied_names:
+                summary["headers_applied"] = applied_names
+                summary["notes"].append(f"Applied auth header(s): {', '.join(applied_names)}")
+
+        parsed_cookies = self._parse_cookie_string(self.opts.auth_cookies or "")
+        if parsed_cookies:
+            self._apply_cookie_overrides(parsed_cookies, hostname)
+            summary["cookie_header_applied"] = True
+            summary["notes"].append(f"Applied cookie override(s): {', '.join(parsed_cookies.keys())}")
+
+        if mode_req == "cookie_header" or not has_creds:
+            if parsed_cookies or summary["headers_applied"]:
+                summary["mode"] = "cookie_header" if parsed_cookies else "headers"
+                summary["authenticated"] = True
+            return summary, cookie_events
+
+        summary["identity"] = str(self.opts.username or "")
+        candidate_login = urljoin(origin + "/", self.opts.login_url) if self.opts.login_url else target_url
+        if urlparse(candidate_login).netloc.lower() != target_netloc:
+            summary["notes"].append("Skipped authentication: login_url is outside target origin")
+            return summary, cookie_events
+
+        pre_cookies = self._cookie_snapshot()
+        r0 = None
+        r0_text = ""
+        r0_url = candidate_login
+        r0_ct = ""
+        try:
+            r0 = self._session.get(
+                candidate_login,
+                timeout=self.opts.timeout,
+                allow_redirects=True,
+                verify=self._get_verify_target(),
+            )
+            r0_url = str(getattr(r0, "url", "") or candidate_login)
+            r0_ct = str((getattr(r0, "headers", None) or {}).get("Content-Type", "") or getattr(r0, "headers", {}).get("content-type", "")).lower()
+            r0_text = str(getattr(r0, "text", "") or "")
+            sc_pre = self._extract_cookies_from_response_chain(r0)
+            if sc_pre:
+                cookie_events.append((r0_url, sc_pre, True))
+            pre_cookies = self._cookie_snapshot()
+            if parsed_cookies:
+                self._apply_cookie_overrides(parsed_cookies, hostname)
+        except Exception as exc:
+            summary["notes"].append(f"Pre-auth probe failed: {exc}")
+
+        # Try HTML form discovery/submission first unless mode explicitly requests json_api
+        form_spec = None
+        if mode_req in ("auto", "form") and r0_text and "json" not in r0_ct:
+            form_spec = self._extract_login_form_payload(r0_text, r0_url, self.opts.username or "", self.opts.password or "")
+
+        if mode_req in ("auto", "form") and not form_spec and not self.opts.login_url:
+            probe_candidates: list[str] = []
+            if _BS4_OK and r0_text:
+                try:
+                    soup = BeautifulSoup(r0_text, "html.parser")
+                    for tag in soup.find_all("a", href=True):
+                        href_full = urljoin(r0_url, tag["href"].strip()).split("#")[0]
+                        if urlparse(href_full).netloc.lower() == target_netloc and self._is_login_path(urlparse(href_full).path):
+                            if href_full not in probe_candidates:
+                                probe_candidates.append(href_full)
+                except Exception:
+                    pass
+            for fallback_p in ("/login", "/login.php", "/signin", "/auth/login"):
+                u = origin + fallback_p
+                if u not in probe_candidates:
+                    probe_candidates.append(u)
+            for cand_u in probe_candidates[:4]:
+                try:
+                    rc = self._session.get(
+                        cand_u,
+                        timeout=self.opts.probe_timeout,
+                        allow_redirects=True,
+                        verify=self._get_verify_target(),
+                    )
+                    rc_url = str(getattr(rc, "url", "") or cand_u)
+                    rc_text = str(getattr(rc, "text", "") or "")
+                    sc_cand = self._extract_cookies_from_response_chain(rc)
+                    if sc_cand:
+                        cookie_events.append((rc_url, sc_cand, True))
+                    pre_cookies = self._cookie_snapshot()
+                    if parsed_cookies:
+                        self._apply_cookie_overrides(parsed_cookies, hostname)
+                    spec = self._extract_login_form_payload(rc_text, rc_url, self.opts.username or "", self.opts.password or "")
+                    if spec:
+                        form_spec = spec
+                        break
+                except Exception:
+                    continue
+
+        if mode_req in ("auto", "form") and form_spec:
+            post_url, payload = form_spec
+            if urlparse(post_url).netloc.lower() == target_netloc:
+                try:
+                    post_r = self._session.post(
+                        post_url,
+                        data=payload,
+                        timeout=self.opts.timeout,
+                        allow_redirects=True,
+                        verify=self._get_verify_target(),
+                    )
+                    sc_post = self._extract_cookies_from_response_chain(post_r)
+                    if sc_post:
+                        cookie_events.append((post_url, sc_post, False))
+                    post_cookies = self._cookie_snapshot()
+
+                    overlapping_sess = [
+                        k for k in pre_cookies
+                        if k in post_cookies and any(tok in k.lower() for tok in session_tokens)
+                    ]
+                    if overlapping_sess:
+                        summary["session_rotated"] = any(pre_cookies[k] != post_cookies[k] for k in overlapping_sess)
+
+                    if parsed_cookies:
+                        rotated_names = {k.lower() for k in overlapping_sess if summary.get("session_rotated")}
+                        self._apply_cookie_overrides(parsed_cookies, hostname, skip_keys=rotated_names)
+
+                    post_final_url = str(getattr(post_r, "url", "") or post_url)
+                    post_final_path = urlparse(post_final_url).path.rstrip("/") or "/"
+                    post_text = str(getattr(post_r, "text", "") or "")
+                    post_low = post_text.lower()
+                    has_fail = any(m in post_low for m in ("login failed", "invalid credentials", "incorrect password", "authentication failed"))
+                    still_login_form = bool(self._extract_login_form_payload(post_text, post_final_url, self.opts.username or "", self.opts.password or ""))
+                    if int(getattr(post_r, "status_code", 0) or 0) < 400 and not has_fail and (not self._is_login_path(post_final_path) or not still_login_form):
+                        summary["authenticated"] = True
+                        summary["mode"] = "form"
+                        summary["login_url"] = post_url
+                        summary["landing_url"] = post_final_url
+                        summary["notes"].append(f"Form authentication succeeded via {urlparse(post_url).path or '/'}")
+                        return summary, cookie_events
+                    summary["login_url"] = post_url
+                    summary["mode"] = "form"
+                    summary["notes"].append(f"Form login at {urlparse(post_url).path or '/'} did not confirm authenticated state")
+                except Exception as exc:
+                    summary["notes"].append(f"Form login request failed: {exc}")
+
+        # Try JSON API login (explicit json_api mode, API/REST login_url, or fallback in auto mode)
+        if mode_req == "json_api" or (
+            mode_req == "auto"
+            and not summary["authenticated"]
+            and (
+                not form_spec
+                or any(k in candidate_login.lower() for k in ("/rest/", "/api/", "/auth/"))
+            )
+        ):
+            api_candidates = (
+                [candidate_login]
+                if self.opts.login_url
+                else [origin + p for p in ("/rest/user/login", "/api/auth/login", "/api/login", "/auth/login")]
+            )
+            for api_u in api_candidates[:4]:
+                if urlparse(api_u).netloc.lower() != target_netloc:
+                    continue
+                use_email_first = ("@" in (self.opts.username or "")) or ("/rest/user/login" in api_u.lower())
+                first_body = {"email": self.opts.username, "password": self.opts.password} if use_email_first else {"username": self.opts.username, "password": self.opts.password}
+                alt_body = {"username": self.opts.username, "password": self.opts.password} if use_email_first else {"email": self.opts.username, "password": self.opts.password}
+                for req_body in (first_body, alt_body):
+                    try:
+                        api_r = self._session.post(
+                            api_u,
+                            json=req_body,
+                            timeout=self.opts.probe_timeout,
+                            allow_redirects=True,
+                            verify=self._get_verify_target(),
+                        )
+                    except Exception:
+                        break
+                    sc_api = self._extract_cookies_from_response_chain(api_r)
+                    if sc_api:
+                        cookie_events.append((api_u, sc_api, False))
+                    st = int(getattr(api_r, "status_code", 0) or 0)
+                    if st in (200, 201):
+                        token = ""
+                        try:
+                            token = self._extract_token_from_json(api_r.json())
+                        except Exception:
+                            token = ""
+                        if token:
+                            self._session.headers["Authorization"] = f"Bearer {token}"
+                            summary["authenticated"] = True
+                            summary["mode"] = "json_api"
+                            summary["login_url"] = api_u
+                            summary["notes"].append(f"JSON API auth succeeded via {urlparse(api_u).path} (Bearer token attached)")
+                            return summary, cookie_events
+                        post_cookies = self._cookie_snapshot()
+                        if post_cookies != pre_cookies:
+                            summary["authenticated"] = True
+                            summary["mode"] = "json_api"
+                            summary["login_url"] = api_u
+                            summary["notes"].append(f"JSON API auth set session cookie via {urlparse(api_u).path}")
+                            return summary, cookie_events
+                        break
+                    if st not in (400, 422):
+                        break
+
+        return summary, cookie_events
 
     def _build_session(self) -> "Session":
         s = requests.Session()
@@ -839,7 +1392,7 @@ class TargetScanner:
                 stream=True,
             )
             headers_lc = {k.lower(): v for k, v in r.headers.items()}
-            set_cookies = self._extract_raw_set_cookies(r, headers_lc)
+            set_cookies = self._extract_cookies_from_response_chain(r)
             redirect_chain = [resp.url for resp in r.history]
             ct = headers_lc.get("content-type", "")
             r.raw.read(1)
@@ -851,6 +1404,7 @@ class TargetScanner:
                 redirect_chain=redirect_chain,
                 crawl_depth=depth,
                 set_cookies=set_cookies,
+                final_url=str(getattr(r, "url", "") or url),
             )
         except Exception as exc:
             return PageInfo(
@@ -1191,25 +1745,45 @@ class TargetScanner:
                         return (evs, exposed, found_eps)
 
                     ct_clean = headers_lc.get("content-type", "").split(";")[0].strip()
-                    evs.extend(self._match_path_signatures(probe_url))
-                    evs.extend(self._match_header_signatures(headers_lc, probe_url))
-                    if r.status_code in (200, 201, 301, 302, 401, 403):
+                    req_path = urlparse(probe_url).path.rstrip("/") or "/"
+                    redirected_to_login = bool(
+                        r.history
+                        and self._is_login_path(final_path)
+                        and not self._is_login_path(req_path)
+                    )
+                    reported_status = (
+                        int(getattr(r.history[0], "status_code", 302) or 302)
+                        if redirected_to_login
+                        else r.status_code
+                    )
+                    if not redirected_to_login:
+                        path_evs = self._match_path_signatures(probe_url)
+                        if reported_status not in (200, 201):
+                            path_evs = [ev for ev in path_evs if ev.category != "upload"]
+                        evs.extend(path_evs)
+                        evs.extend(self._match_header_signatures(headers_lc, probe_url))
+                    if reported_status in (200, 201, 301, 302, 401, 403):
+                        note_str = (
+                            f"HTTP {reported_status} (auth-gated -> {final_path})"
+                            if redirected_to_login
+                            else f"HTTP {reported_status}" + (f" -> {final_path}" if r.history else "")
+                        )
                         found_eps.append(DiscoveredEndpoint(
                             url=probe_url,
-                            status_code=r.status_code,
+                            status_code=reported_status,
                             content_type=ct_clean,
                             source="dir_fuzz",
-                            notes=f"HTTP {r.status_code}" + (f" -> {final_path}" if r.history else ""),
+                            notes=note_str,
                         ))
-                        if self._is_exposure_path(probe_url):
-                            exposed.append(f"{probe_url} [{r.status_code}]")
-                        if any(kw in path for kw in ("/upload", "/files", "/media/upload")):
+                        if not redirected_to_login and reported_status not in (301, 302, 401, 403) and self._is_exposure_path(probe_url):
+                            exposed.append(f"{probe_url} [{reported_status}]")
+                        if not redirected_to_login and reported_status in (200, 201) and any(kw in path for kw in ("/upload", "/files", "/media/upload")):
                             evs.append(TechEvidence(
                                 tech="File Upload Endpoint",
                                 category="upload",
                                 weight=4,
                                 source=f"path_probe:{path}",
-                                value=f"HTTP {r.status_code}",
+                                value=f"HTTP {reported_status}",
                             ))
             except Exception:
                 pass   # closed port / timeout — silently skip
@@ -1547,6 +2121,11 @@ class TargetScanner:
         qs = parse_qs(parsed.query, keep_blank_values=True)
         if not qs:
             return None
+        # Ignore Apache mod_autoindex sorting links (?C=N;O=D, ?C=M;O=A, etc.)
+        if re.match(r"^C=[NMSD][;&]O=[AD]$", parsed.query, re.IGNORECASE) or (
+            set(qs.keys()) <= {"C", "O"} and all(len("".join(v)) <= 5 for v in qs.values())
+        ):
+            return None
         param_names = list(qs.keys())
         base_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
         lower_names = " ".join(p.lower() for p in param_names)
@@ -1769,16 +2348,28 @@ class TargetScanner:
     def _analyze_session_cookies(
         crawled_pages: list[PageInfo],
         inspection_endpoints: list[InspectionEndpoint],
+        extra_cookie_events: Optional[list[tuple[str, list[str], bool]]] = None,
+        auth_summary: Optional[dict] = None,
+        session_cookies_jar: Optional[object] = None,
     ) -> list[dict]:
-        """Inspect Set-Cookie headers across crawled pages for session tracking and security flags."""
+        """Inspect Set-Cookie headers across crawled pages and auth phases for session tracking and security flags."""
         auth_pages = {ep.source_page for ep in inspection_endpoints if ep.category == "authentication"}
         seen: dict[str, dict] = {}
         session_tokens = ("jsessionid", "phpsessid", "asp.net_sessionid", "session", "sid", "auth", "token")
+        auth_rotated = (auth_summary or {}).get("session_rotated")
 
+        events: list[tuple[str, list[str], Optional[bool]]] = []
+        for ev_url, ev_cookies, ev_pre in (extra_cookie_events or []):
+            if ev_cookies:
+                events.append((ev_url, ev_cookies, ev_pre))
         for page in crawled_pages:
             raw_list = page.set_cookies or (
                 [page.response_headers["set-cookie"]] if page.response_headers.get("set-cookie") else []
             )
+            if raw_list:
+                events.append((page.url, raw_list, None))
+
+        for src_url, raw_list, force_pre_auth in events:
             for raw_sc in raw_list:
                 parts = [p.strip() for p in raw_sc.split(";") if p.strip()]
                 if not parts or "=" not in parts[0]:
@@ -1790,10 +2381,16 @@ class TargetScanner:
                 secure = "secure" in attrs_lower
                 same_site = attrs_lower.get("samesite", "")
                 path_val = attrs_lower.get("path", "/")
+                is_pre = bool(force_pre_auth) if force_pre_auth is not None else ((src_url in auth_pages) or is_sess)
 
                 notes: list[str] = []
                 if is_sess:
-                    notes.append("Issued prior to authentication — verify session ID rotation on login (Session Fixation check)")
+                    if auth_rotated is True:
+                        notes.append("Session ID rotated on login (Session Fixation mitigated)")
+                    elif auth_rotated is False:
+                        notes.append("Session ID NOT rotated on login — Session Fixation risk!")
+                    else:
+                        notes.append("Issued prior to authentication — verify session ID rotation on login (Session Fixation check)")
                 if not http_only:
                     notes.append("Missing HttpOnly flag (readable via document.cookie)")
                 if not secure:
@@ -1802,17 +2399,65 @@ class TargetScanner:
                     notes.append("Missing SameSite attribute (relevant for CSRF)")
 
                 if name not in seen:
-                    seen[name] = {
+                    entry = {
                         "name": name,
                         "is_session_cookie": is_sess,
                         "http_only": http_only,
                         "secure": secure,
                         "same_site": same_site or "unset",
                         "path": path_val,
-                        "issued_on": page.url,
-                        "issued_pre_auth": (page.url in auth_pages) or is_sess,
+                        "issued_on": src_url,
+                        "issued_pre_auth": is_pre,
                         "notes": notes,
                     }
+                    if is_sess and auth_rotated is not None:
+                        entry["rotated_on_login"] = auth_rotated
+                    seen[name] = entry
+                elif force_pre_auth:
+                    seen[name]["issued_pre_auth"] = True
+
+        # Fallback: include active jar cookies not observed directly in headers
+        try:
+            for c in session_cookies_jar or []:
+                cname = getattr(c, "name", None)
+                if not cname or cname in seen:
+                    continue
+                is_sess = any(tok in str(cname).lower() for tok in session_tokens)
+                rest = {str(k).lower(): str(v) for k, v in (getattr(c, "_rest", None) or {}).items()}
+                http_only = "httponly" in rest
+                secure = bool(getattr(c, "secure", False))
+                same_site = rest.get("samesite", "")
+                notes: list[str] = []
+                if is_sess:
+                    if auth_rotated is True:
+                        notes.append("Session ID rotated on login (Session Fixation mitigated)")
+                    elif auth_rotated is False:
+                        notes.append("Session ID NOT rotated on login — Session Fixation risk!")
+                    else:
+                        notes.append("Active session cookie in jar")
+                if not http_only:
+                    notes.append("Missing HttpOnly flag (readable via document.cookie)")
+                if not secure:
+                    notes.append("Missing Secure flag")
+                if not same_site:
+                    notes.append("Missing SameSite attribute (relevant for CSRF)")
+                entry = {
+                    "name": str(cname),
+                    "is_session_cookie": is_sess,
+                    "http_only": http_only,
+                    "secure": secure,
+                    "same_site": same_site or "unset",
+                    "path": str(getattr(c, "path", "/") or "/"),
+                    "issued_on": (auth_summary or {}).get("login_url") or "session_jar",
+                    "issued_pre_auth": is_sess,
+                    "notes": notes,
+                }
+                if is_sess and auth_rotated is not None:
+                    entry["rotated_on_login"] = auth_rotated
+                seen[str(cname)] = entry
+        except Exception:
+            pass
+
         return list(seen.values())
 
     @staticmethod
@@ -1921,7 +2566,7 @@ class TargetScanner:
     def _check_security_gaps(self, headers: dict[str, str]) -> list[SecurityGap]:
         gaps: list[SecurityGap] = []
         severity_map = {
-            "x-content-type-options":    "high",
+            "x-content-type-options":    "medium",
             "content-security-policy":    "high",
             "x-frame-options":            "medium",
             "strict-transport-security":  "medium",
@@ -1989,6 +2634,7 @@ class TargetScanner:
         tech_evidence:    Optional[list[TechEvidence]] = None,
         has_ingress:      bool = True,
         include_latent:   bool = False,
+        has_archive_signals: bool = False,
     ) -> list[PolyglotRecommendation]:
         """
         Map discovered evidence to polyglot strategy recommendations.
@@ -2086,17 +2732,17 @@ class TargetScanner:
             is_latent_gap = False
             if "mime-sniff" in gap.gap.lower():
                 for s in (content_surfaces or []):
-                    if s.category in ("media_serving", "download_serve"):
+                    if s.category in ("media_serving", "download_serve", "param_reflection") and s.exploitability == "active":
                         gap_eps.extend(s.endpoints or [s.url])
                 if upload_endpoints:
                     gap_eps.extend([ep.url for ep in upload_endpoints])
-                elif not has_ingress:
+                if not gap_eps:
                     is_latent_gap = True
             elif "csp" in gap.gap.lower():
                 for s in (content_surfaces or []):
-                    if s.category in ("content_embed", "media_serving"):
+                    if s.category in ("content_embed", "media_serving", "svg_serving", "param_reflection") and s.exploitability == "active":
                         gap_eps.extend(s.endpoints or [s.url])
-                if not has_ingress:
+                if not gap_eps and not upload_endpoints:
                     is_latent_gap = True
             if not gap_eps and target_url:
                 gap_eps = [target_url]
@@ -2110,8 +2756,13 @@ class TargetScanner:
                         _add(gap.gap, v, endpoints=gap_eps, exploitability=exploit_mode)
                         break
 
-        # If upload endpoints found — flag archive-worker possibility
-        if upload_endpoints and "Archive worker detected" in strategy_map:
+        # Only flag archive-worker vector when archive/extraction indicators are observed
+        archive_accept = any(
+            any(ext in " ".join(ep.accept).lower() for ext in ("zip", "archive", "tar", "gz"))
+            for ep in upload_endpoints
+        )
+        has_doc_surface = any(s.category == "doc_processing" for s in (content_surfaces or []))
+        if upload_endpoints and (has_archive_signals or archive_accept or has_doc_surface) and "Archive worker detected" in strategy_map:
             _add(
                 "Archive worker detected",
                 strategy_map["Archive worker detected"],
@@ -2137,6 +2788,202 @@ class TargetScanner:
                 )
 
         return recs
+
+    # ── Internal: Asset classification & source-sink correlation ──────────────
+
+    _USER_STORAGE_SEGMENTS = (
+        "/upload/", "/uploads/", "/hackable/uploads/", "/user_uploads/",
+        "/user-uploads/", "/usercontent/", "/user-content/", "/avatars/",
+        "/avatar/", "/attachments/", "/userfiles/", "/files/",
+    )
+    _STATIC_UI_SEGMENTS = (
+        "/images/", "/img/", "/imgs/", "/icon/", "/icons/", "/ico/",
+        "/themes/", "/theme/", "/skins/", "/skin/", "/css/", "/fonts/",
+        "/font/", "/static/", "/assets/", "/wp-includes/", "/dist/",
+        "/build/", "/vendor/",
+    )
+    _STATIC_BUNDLE_EXTS = (".css", ".js", ".mjs", ".map", ".woff", ".woff2", ".ttf", ".eot", ".ico")
+
+    @classmethod
+    def _is_user_storage_path(cls, url: str) -> bool:
+        """Return True when URL path points to user-upload / dynamic file storage."""
+        path = urlparse(url).path.lower()
+        if any(b in path for b in ("/static/media/", "/assets/media/")):
+            return False
+        if path.endswith(("/upload", "/uploads", "/files", "/media")) or "/media/" in path:
+            return True
+        return any(seg in path for seg in cls._USER_STORAGE_SEGMENTS)
+
+    @classmethod
+    def _is_static_ui_asset_url(cls, url: str) -> bool:
+        """
+        Return True for bundled static UI chrome (e.g. /dvwa/images/*.png,
+        /static/img/*, /assets/images/*, /icons/*, /themes/*, favicon.ico)
+        that cannot be overwritten by user upload endpoints.
+        """
+        parsed = urlparse(url)
+        if parsed.query:
+            return False
+        path = parsed.path.lower()
+        if cls._is_user_storage_path(url) or any(s in path for s in ("/download/", "/export/")):
+            return False
+        if any(seg in path for seg in cls._STATIC_UI_SEGMENTS):
+            return True
+        base = path.rsplit("/", 1)[-1]
+        if base.startswith(("favicon.", "apple-touch-icon")) or base == "robots.txt":
+            return True
+        return False
+
+    def _is_endpoint_upload_correlated(
+        self,
+        ep_url: str,
+        upload_endpoints: list[UploadEndpoint],
+        upload_api_routes: set[str],
+        has_server_ingress: bool,
+    ) -> bool:
+        """
+        Verify whether a candidate sink endpoint plausibly receives content from
+        an observed upload or binary API ingestion source.
+        """
+        if not has_server_ingress:
+            return False
+        ep_origin = self._origin(ep_url)
+        ep_host = (urlparse(ep_url).hostname or "").lower()
+        ep_path = urlparse(ep_url).path.rstrip("/").lower() or "/"
+
+        if self._is_user_storage_path(ep_url):
+            return True
+
+        for up in upload_endpoints:
+            if self._origin(up.url) != ep_origin and self._origin(up.source_page) != ep_origin:
+                continue
+            up_path = urlparse(up.url).path.rstrip("/").lower() or "/"
+            if up_path != "/" and (ep_path == up_path or ep_path.startswith(up_path + "/")):
+                return True
+        return False
+
+    def _inspect_asset_headers(
+        self,
+        url: str,
+        crawled_by_url: dict[str, "PageInfo"],
+    ) -> Optional[tuple[int, dict[str, str]]]:
+        """Return (status_code, headers_lc) from crawl cache or a lightweight HEAD probe."""
+        cached = crawled_by_url.get(url)
+        if cached is not None:
+            return cached.status_code, cached.response_headers
+        if not self.opts.probe_common_paths:
+            return None
+        try:
+            r = self._session.head(
+                url,
+                timeout=self.opts.probe_timeout,
+                allow_redirects=True,
+                verify=self._get_verify_target(),
+            )
+            return int(r.status_code), {k.lower(): v for k, v in r.headers.items()}
+        except Exception:
+            return None
+
+    def _refine_surface_with_correlation(
+        self,
+        surface: ContentSurface,
+        page_url: str,
+        upload_endpoints: list[UploadEndpoint],
+        api_ingestion_pages: set[str],
+        upload_api_routes: set[str],
+        has_server_ingress: bool,
+        crawled_by_url: dict[str, "PageInfo"],
+    ) -> Optional[ContentSurface]:
+        """
+        Verify endpoint response headers and per-surface source-sink correlation
+        so unrelated static assets are never labeled as active delivery chains.
+        """
+        eps = list(surface.endpoints or ([surface.url] if surface.url else []))
+
+        # Verify actual headers for media_serving / download_serve when available
+        if surface.category in ("media_serving", "download_serve") and eps:
+            kept: list[str] = []
+            for idx, ep in enumerate(eps):
+                info = self._inspect_asset_headers(ep, crawled_by_url) if idx < 5 else (
+                    (crawled_by_url[ep].status_code, crawled_by_url[ep].response_headers)
+                    if ep in crawled_by_url else None
+                )
+                if info is not None:
+                    st, hdrs = info
+                    if st in (404, 410) and ep in crawled_by_url:
+                        continue
+                    if st in (200, 201):
+                        ct = hdrs.get("content-type", "").lower()
+                        cd = hdrs.get("content-disposition", "").lower()
+                        ep_nosniff = "nosniff" in hdrs.get("x-content-type-options", "").lower()
+                        if surface.category == "download_serve":
+                            if "attachment" in cd:
+                                continue
+                            if "text/html" in ct and not self._is_user_storage_path(ep):
+                                continue
+                        if surface.category == "media_serving" and ep_nosniff and "image/" in ct and "svg" not in ct:
+                            continue
+                kept.append(ep)
+            if not kept:
+                return None
+            surface.endpoints = kept
+            surface.url = kept[0]
+
+        if surface.exploitability != "active":
+            return surface
+
+        if surface.category in ("api_ingestion", "param_reflection", "doc_processing"):
+            return surface
+
+        if surface.category == "svg_serving":
+            ev_low = surface.evidence.lower()
+            if "upload" in ev_low:
+                return surface
+
+        if surface.category not in ("media_serving", "download_serve", "content_embed", "svg_serving"):
+            return surface
+
+        upload_pages = {up.source_page for up in upload_endpoints if up.source_page} | {up.url for up in upload_endpoints}
+        same_page_ingress = (page_url in upload_pages) or (page_url in api_ingestion_pages)
+        if same_page_ingress:
+            return surface
+
+        correlated_eps = [
+            ep for ep in (surface.endpoints or [surface.url])
+            if self._is_endpoint_upload_correlated(ep, upload_endpoints, upload_api_routes, has_server_ingress)
+        ]
+        if correlated_eps:
+            surface.endpoints = correlated_eps
+            surface.url = correlated_eps[0]
+            return surface
+
+        # No correlated upload path -> downgrade to latent instead of false Active Delivery
+        surface.exploitability = "latent"
+        if surface.category == "media_serving":
+            surface.label = "Inline Media Serving (Latent Supply-Chain Vector)"
+            surface.severity = "medium"
+            surface.risk_note = (
+                "Same-origin media served without X-Content-Type-Options: nosniff, but no upload or "
+                "ingestion endpoint maps to this asset path. Delivery requires supply-chain poisoning."
+            )
+            surface.delivery_chain = "Git Commit / Asset Supply Chain → CDN Build Deploy → Media Direct URL Access → Browser MIME Confusion XSS"
+        elif surface.category == "download_serve":
+            surface.label = "File Download / Serve Endpoint (Latent Supply-Chain)"
+            surface.severity = "medium"
+            surface.risk_note = (
+                "File download/serve endpoint lacks attachment disposition, but no correlated upload "
+                "source maps to this path."
+            )
+            surface.delivery_chain = "Asset Bundled in Repository → Served via Download Route without C-D: attachment → Inline Browser Rendering"
+        elif surface.category == "content_embed":
+            surface.label = "Same-Origin Content Embedding (Latent Supply-Chain)"
+            surface.severity = "low"
+            surface.delivery_chain = "Asset Repository Injection → Unsandboxed Embedding → Same-Origin Execution"
+        elif surface.category == "svg_serving":
+            surface.label = "SVG Vector Asset Endpoint (Latent Supply-Chain)"
+            if surface.severity == "high":
+                surface.severity = "medium"
+        return surface
 
     # ── Internal: Content surface analysis ────────────────────────────────────
 
@@ -2172,7 +3019,7 @@ class TargetScanner:
                 src = tag.get("src") or tag.get("srcset") or ""
                 if src:
                     abs_src = urljoin(page_url, str(src).split(",")[0].strip().split(" ")[0])
-                    if self._origin(abs_src) == origin:
+                    if self._origin(abs_src) == origin and not self._is_static_ui_asset_url(abs_src):
                         same_origin_media.append(tag.name + ": " + str(src)[:60])
                         if abs_src not in media_endpoints:
                             media_endpoints.append(abs_src)
@@ -2296,10 +3143,14 @@ class TargetScanner:
             same_origin_embeds = []
             embed_endpoints = []
             for tag in embed_tags:
+                if tag.name == "iframe" and tag.has_attr("sandbox"):
+                    sb_val = str(tag.get("sandbox") or "").lower()
+                    if not ("allow-scripts" in sb_val and "allow-same-origin" in sb_val):
+                        continue
                 src = tag.get("src") or tag.get("data") or ""
                 if src:
                     abs_src = urljoin(page_url, str(src))
-                    if self._origin(abs_src) == origin:
+                    if self._origin(abs_src) == origin and not self._is_static_ui_asset_url(abs_src):
                         same_origin_embeds.append(tag.name + ": " + str(src)[:60])
                         if abs_src not in embed_endpoints:
                             embed_endpoints.append(abs_src)
@@ -2417,9 +3268,15 @@ class TargetScanner:
             download_links = []
             for tag in soup.find_all("a", href=True):
                 href = str(tag.get("href", "")).lower()
-                if any(p in href for p in ["/download", "/export", "/files/", "/media/", "/assets/"]):
+                if any(p in href for p in ["/download", "/export", "/files/", "/media/", "/uploads/", "/attachments/"]):
                     abs_href = urljoin(page_url, tag["href"])
-                    if self._origin(abs_href) == origin and abs_href not in download_links:
+                    href_path = urlparse(abs_href).path.lower()
+                    if (
+                        self._origin(abs_href) == origin
+                        and not self._is_static_ui_asset_url(abs_href)
+                        and not href_path.endswith(self._STATIC_BUNDLE_EXTS)
+                        and abs_href not in download_links
+                    ):
                         download_links.append(abs_href)
             if download_links:
                 if has_ingress:
@@ -2595,10 +3452,13 @@ class TargetScanner:
         # File served inline (no Content-Disposition: attachment) with a parseable MIME
         inline_mimes = ["image/", "application/pdf", "application/zip",
                         "application/octet-stream", "application/x-php"]
+        nosniff = "nosniff" in headers.get("x-content-type-options", "").lower()
         if any(m in ct for m in inline_mimes) and "attachment" not in cd:
-            user_paths = ["/upload", "/uploads", "/files", "/media", "/static",
-                          "/assets", "/download", "/export", "/content", "/storage"]
-            if any(p in path for p in user_paths):
+            if "image/" in ct and "svg" not in ct and nosniff:
+                return surfaces
+            user_paths = ["/upload", "/uploads", "/hackable/uploads", "/files", "/media",
+                          "/download", "/export", "/content", "/storage", "/attachments", "/user"]
+            if any(p in path for p in user_paths) and not self._is_static_ui_asset_url(url):
                 if has_ingress:
                     surfaces.append(ContentSurface(
                         category="download_serve",

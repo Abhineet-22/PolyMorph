@@ -465,13 +465,28 @@ def fuzz_directories(
                 if r.history and soft_final and final_path == soft_final:
                     return None
 
-            if r.status_code in (200, 201, 204, 301, 302, 307, 308, 401, 403, 500):
+            req_path = urlparse(probe_url).path.rstrip("/") or "/"
+            login_exact = (
+                "/login", "/login.php", "/login.jsp", "/signin", "/sign-in",
+                "/auth", "/auth/login", "/rest/user/login", "/api/auth/login", "/wp-login.php",
+            )
+            fin_low = final_path.lower()
+            req_low = req_path.lower()
+            redirected_to_login = bool(
+                r.history
+                and (fin_low in login_exact or fin_low.endswith(login_exact))
+                and not (req_low in login_exact or req_low.endswith(login_exact))
+            )
+            rep_status = int(getattr(r.history[0], "status_code", 302) or 302) if redirected_to_login else r.status_code
+
+            if rep_status in (200, 201, 204, 301, 302, 307, 308, 401, 403, 500):
                 return {
                     "url": probe_url,
-                    "status_code": r.status_code,
+                    "status_code": rep_status,
                     "content_type": headers_lc.get("content-type", "").split(";")[0].strip(),
                     "content_length": cl,
                     "final_url": r.url,
+                    "auth_gated": redirected_to_login,
                     "source": f"dir_fuzz:{wl_file.name}",
                 }
         except Exception:

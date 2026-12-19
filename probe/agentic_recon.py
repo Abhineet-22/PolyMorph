@@ -49,6 +49,7 @@ PREFERRED_OLLAMA_MODELS = [
     "qwen2.5:3b",
     "mistral-nemo",
     "mistral:7b",
+    "qwen-red:latest"
 ]
 
 

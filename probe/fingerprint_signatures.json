@@ -88,7 +88,6 @@
     {"pattern": "/graphql",         "tech": "GraphQL API",          "category": "api",       "weight": 4},
     {"pattern": "/swagger",         "tech": "OpenAPI/Swagger",      "category": "api",       "weight": 3},
     {"pattern": "/openapi",         "tech": "OpenAPI/Swagger",      "category": "api",       "weight": 3},
-    {"pattern": "/docs",            "tech": "API Docs (FastAPI/etc.)","category": "api",     "weight": 2},
     {"pattern": "/redoc",           "tech": "ReDoc (FastAPI)",      "category": "api",       "weight": 3},
     {"pattern": "/actuator",        "tech": "Spring Boot Actuator", "category": "framework", "weight": 5},
     {"pattern": "/.git",            "tech": "Exposed .git",         "category": "exposure",  "weight": 5},
@@ -123,6 +122,8 @@
     {"pattern": "laravel",             "tech": "Laravel (PHP)",         "category": "framework", "weight": 2},
     {"pattern": "csrf_token",          "tech": "CSRF Token (various)",  "category": "security",  "weight": 1},
     {"pattern": "graphql",             "tech": "GraphQL",               "category": "api",       "weight": 3},
+    {"pattern": "swagger-ui",          "tech": "OpenAPI/Swagger",       "category": "api",       "weight": 3},
+    {"pattern": "redoc",               "tech": "ReDoc (FastAPI)",       "category": "api",       "weight": 3},
     {"pattern": "socket.io",           "tech": "Socket.IO (Node.js)",   "category": "framework", "weight": 3},
     {"pattern": "inertia",             "tech": "InertiaJS (Laravel/Rails)","category": "framework","weight": 3}
   ],

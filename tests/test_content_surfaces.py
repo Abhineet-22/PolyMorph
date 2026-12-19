@@ -969,6 +969,536 @@ def test_recon_observes_explicit_database_signals():
     assert "PostgreSQL" in obs_engines
 
 
+def test_authenticated_form_login_csrf_rotation_and_logout_skip():
+    """Verify auto/form login preserves CSRF tokens & submit button, detects cookie rotation, skips logout, and discovers post-login uploads."""
+    from http.cookiejar import Cookie
+    from unittest.mock import MagicMock
+
+    scanner = TargetScanner(
+        ScanOptions(
+            max_depth=2,
+            max_pages=20,
+            probe_common_paths=True,
+            fuzz_directories=False,
+            use_seclists_agent=False,
+            auth_mode="auto",
+            username="admin",
+            password="super_secret_password_123",
+            auth_cookies="security=low",
+        )
+    )
+
+    state = {"logged_in": False, "logout_hit": False, "post_payload": {}}
+
+    class _FakeResp:
+        def __init__(self, url, status_code=200, text="", headers=None, history=None):
+            self.url = url
+            self.status_code = status_code
+            self._text = text
+            self.content = text.encode("utf-8")
+            self.headers = headers or {}
+            self.history = history or []
+            self.cookies = []
+            self.raw = MagicMock()
+            self.raw.read = MagicMock(return_value=b"")
+            self.raw.headers = None
+
+        @property
+        def text(self):
+            return self._text
+
+    def _set_jar_cookie(name, value):
+        scanner._session.cookies.set(name, value, domain="dvwa.test", path="/")
+
+    login_html = """<html><body>
+      <form action="login.php" method="post">
+        <input type="text" name="username" />
+        <input type="password" name="password" />
+        <input type="submit" name="Login" value="Login" />
+        <input type="hidden" name="user_token" value="csrf_tok_99" />
+      </form>
+    </body></html>"""
+
+    index_html = """<html><body>
+      <a href="/vulnerabilities/upload/">Upload</a>
+      <a href="/setup.php">Setup</a>
+      <a href="/logout.php">Logout</a>
+    </body></html>"""
+
+    upload_html = """<html><body>
+      <form enctype="multipart/form-data" method="post" action="#">
+        <input type="file" name="uploaded" />
+        <input type="submit" name="Upload" value="Upload" />
+      </form>
+    </body></html>"""
+
+    setup_html = """<html><body>Backend database: MySQL<br/>PHP version: 7.4</body></html>"""
+
+    def _fake_get(url, **kwargs):
+        u_clean = url.rstrip("/")
+        if u_clean == "http://dvwa.test/__polymorph_nonexistent_probe_9f8a7b__":
+            return _FakeResp(url, status_code=404, text="Not Found", headers={"Content-Type": "text/html"})
+        if u_clean == "http://dvwa.test/logout.php":
+            state["logout_hit"] = True
+            state["logged_in"] = False
+            return _FakeResp("http://dvwa.test/login.php", status_code=200, text=login_html, headers={"Content-Type": "text/html"})
+        if u_clean in ("http://dvwa.test", "http://dvwa.test/index.php"):
+            if not state["logged_in"]:
+                _set_jar_cookie("PHPSESSID", "pre_sess_111")
+                h302 = _FakeResp(
+                    "http://dvwa.test/",
+                    status_code=302,
+                    headers={"Location": "login.php", "Set-Cookie": "PHPSESSID=pre_sess_111; path=/; HttpOnly"},
+                )
+                return _FakeResp(
+                    "http://dvwa.test/login.php",
+                    status_code=200,
+                    text=login_html,
+                    headers={"Content-Type": "text/html"},
+                    history=[h302],
+                )
+            return _FakeResp("http://dvwa.test/index.php", status_code=200, text=index_html, headers={"Content-Type": "text/html"})
+        if u_clean == "http://dvwa.test/login.php":
+            return _FakeResp(url, status_code=200, text=login_html, headers={"Content-Type": "text/html"})
+        if u_clean == "http://dvwa.test/vulnerabilities/upload":
+            if not state["logged_in"]:
+                return _FakeResp("http://dvwa.test/login.php", status_code=200, text=login_html, history=[_FakeResp(url, 302)])
+            return _FakeResp("http://dvwa.test/vulnerabilities/upload/", status_code=200, text=upload_html, headers={"Content-Type": "text/html"})
+        if u_clean == "http://dvwa.test/setup.php":
+            return _FakeResp(url, status_code=200, text=setup_html, headers={"Content-Type": "text/html"})
+        return _FakeResp(url, status_code=404, text="Not Found", headers={"Content-Type": "text/html"})
+
+    def _fake_post(url, data=None, **kwargs):
+        state["post_payload"] = dict(data or {})
+        if (
+            data
+            and data.get("username") == "admin"
+            and data.get("password") == "super_secret_password_123"
+            and data.get("user_token") == "csrf_tok_99"
+            and data.get("Login") == "Login"
+        ):
+            state["logged_in"] = True
+            _set_jar_cookie("PHPSESSID", "auth_sess_999")
+            h302 = _FakeResp(
+                url,
+                status_code=302,
+                headers={"Set-Cookie": "PHPSESSID=auth_sess_999; path=/; HttpOnly"},
+            )
+            return _FakeResp(
+                "http://dvwa.test/index.php",
+                status_code=200,
+                text=index_html,
+                headers={"Content-Type": "text/html"},
+                history=[h302],
+            )
+        return _FakeResp(url, status_code=200, text=login_html, headers={"Content-Type": "text/html"})
+
+    scanner._session.get = _fake_get
+    scanner._session.head = _fake_get
+    scanner._session.post = _fake_post
+
+    report = scanner.scan("http://dvwa.test")
+    assert report.auth_summary["authenticated"] is True
+    assert report.auth_summary["mode"] == "form"
+    assert report.auth_summary["session_rotated"] is True
+    assert state["logout_hit"] is False
+    assert "super_secret_password_123" not in report.as_json()
+    assert any("/vulnerabilities/upload/" in ep.url for ep in report.upload_endpoints)
+    assert any("MySQL" in d.engine and d.confidence == "observed" for d in report.database_signals)
+    phpsess = next((c for c in report.session_cookies if c["name"] == "PHPSESSID"), None)
+    assert phpsess is not None and phpsess.get("rotated_on_login") is True
+
+
+def test_authenticated_json_api_jwt_login():
+    """Verify JSON API /rest/user/login authenticates via Bearer JWT and skips leaking raw token."""
+    from unittest.mock import MagicMock
+
+    scanner = TargetScanner(
+        ScanOptions(
+            max_depth=1,
+            max_pages=10,
+            probe_common_paths=False,
+            fuzz_directories=False,
+            use_seclists_agent=False,
+            auth_mode="json_api",
+            login_url="/rest/user/login",
+            username="admin@juice-sh.op",
+            password="juice_secret_password",
+        )
+    )
+
+    seen_auth_headers = []
+
+    class _FakeResp:
+        def __init__(self, url, status_code=200, text="", json_data=None, headers=None):
+            self.url = url
+            self.status_code = status_code
+            self._text = text
+            self._json = json_data
+            self.content = text.encode("utf-8")
+            self.headers = headers or {}
+            self.history = []
+            self.cookies = []
+            self.raw = MagicMock()
+            self.raw.read = MagicMock(return_value=b"")
+            self.raw.headers = None
+
+        @property
+        def text(self):
+            return self._text
+
+        def json(self):
+            return self._json
+
+    def _fake_get(url, **kwargs):
+        seen_auth_headers.append(scanner._session.headers.get("Authorization", ""))
+        return _FakeResp(url, status_code=200, text="<html><body><a href='/profile'>Profile</a></body></html>", headers={"Content-Type": "text/html"})
+
+    def _fake_post(url, json=None, **kwargs):
+        if url == "http://juice.test/rest/user/login" and json == {"email": "admin@juice-sh.op", "password": "juice_secret_password"}:
+            return _FakeResp(
+                url,
+                status_code=200,
+                text='{"authentication":{"token":"eyJhbGciOiJIUzI1NiJ9.payload.sig"}}',
+                json_data={"authentication": {"token": "eyJhbGciOiJIUzI1NiJ9.payload.sig"}},
+                headers={"Content-Type": "application/json"},
+            )
+        return _FakeResp(url, status_code=401, text="Unauthorized")
+
+    scanner._session.get = _fake_get
+    scanner._session.head = _fake_get
+    scanner._session.post = _fake_post
+
+    report = scanner.scan("http://juice.test")
+    assert report.auth_summary["authenticated"] is True
+    assert report.auth_summary["mode"] == "json_api"
+    assert any(h == "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig" for h in seen_auth_headers)
+    serialized = report.as_json()
+    assert "juice_secret_password" not in serialized
+    assert "eyJhbGciOiJIUzI1NiJ9" not in serialized
+
+
+def test_auth_redirect_not_exposed_and_apache_autoindex_ignored():
+    """Verify 302->login.php paths are flagged auth-gated instead of 200 exposed, and Apache /docs/?C=N;O=D links are cleaned."""
+    from unittest.mock import MagicMock
+
+    scanner = TargetScanner(
+        ScanOptions(
+            max_depth=1,
+            max_pages=15,
+            probe_common_paths=True,
+            fuzz_directories=False,
+            use_seclists_agent=False,
+        )
+    )
+
+    class _FakeResp:
+        def __init__(self, url, status_code=200, text="", headers=None, history=None):
+            self.url = url
+            self.status_code = status_code
+            self._text = text
+            self.content = text.encode("utf-8")
+            self.headers = headers or {}
+            self.history = history or []
+            self.cookies = []
+            self.raw = MagicMock()
+            self.raw.read = MagicMock(return_value=b"")
+            self.raw.headers = None
+
+        @property
+        def text(self):
+            return self._text
+
+    docs_html = """<html><head><title>Index of /docs</title></head><body>
+      <h1>Index of /docs</h1>
+      <a href="?C=N;O=D">Name</a>
+      <a href="?C=M;O=A">Last modified</a>
+      <a href="DVWA_v1.3.pdf">DVWA_v1.3.pdf</a>
+    </body></html>"""
+
+    def _fake_get(url, **kwargs):
+        u = url.rstrip("/")
+        if u == "http://dvwa.test":
+            return _FakeResp(url, 200, '<html><body><a href="/docs/">docs</a></body></html>', {"Content-Type": "text/html"})
+        if u == "http://dvwa.test/docs":
+            return _FakeResp("http://dvwa.test/docs/", 200, docs_html, {"Content-Type": "text/html"})
+        if u == "http://dvwa.test/phpinfo.php":
+            return _FakeResp(
+                "http://dvwa.test/login.php",
+                200,
+                "<html><form><input type='password' name='password'/></form></html>",
+                {"Content-Type": "text/html"},
+                history=[_FakeResp(url, 302, headers={"Location": "login.php"})],
+            )
+        return _FakeResp(url, 404, "Not Found", {"Content-Type": "text/html"})
+
+    scanner._session.get = _fake_get
+    scanner._session.head = _fake_get
+
+    report = scanner.scan("http://dvwa.test")
+    assert all("phpinfo.php [200]" not in p for p in report.exposed_paths)
+    phpinfo_dep = next((d for d in report.discovered_endpoints if d.url.endswith("/phpinfo.php")), None)
+    assert phpinfo_dep is not None and phpinfo_dep.status_code == 302 and "auth-gated" in phpinfo_dep.notes
+    assert "API Docs (FastAPI/etc.)" not in report.tech_summary
+    assert not any(ep.category == "parameterized" and "/docs" in ep.url for ep in report.inspection_endpoints)
+    assert any(ep.category == "directory_listing" and "/docs" in ep.url for ep in report.inspection_endpoints)
+
+
+def test_login_url_seed_probes_origin_and_finds_post_auth_upload():
+    """Verify passing /login.php as Target URL probes origin (not /login.php/wp-admin) and crawls post-login landing_url."""
+    from unittest.mock import MagicMock
+
+    scanner = TargetScanner(
+        ScanOptions(
+            max_depth=2,
+            max_pages=8,
+            probe_common_paths=True,
+            fuzz_directories=False,
+            use_seclists_agent=False,
+            auth_mode="auto",
+            username="admin",
+            password="password",
+        )
+    )
+
+    state = {"logged_in": False, "probed_urls": []}
+
+    class _FakeResp:
+        def __init__(self, url, status_code=200, text="", headers=None, history=None):
+            self.url = url
+            self.status_code = status_code
+            self._text = text
+            self.content = text.encode("utf-8")
+            self.headers = headers or {}
+            self.history = history or []
+            self.cookies = []
+            self.raw = MagicMock()
+            self.raw.read = MagicMock(return_value=b"")
+            self.raw.headers = None
+
+        @property
+        def text(self):
+            return self._text
+
+    login_html = """<html><body>
+      <form action="login.php" method="post">
+        <input type="text" name="username" />
+        <input type="password" name="password" />
+        <input type="submit" name="Login" value="Login" />
+      </form>
+    </body></html>"""
+
+    index_html = """<html><body><a href="/vulnerabilities/upload/">Upload</a></body></html>"""
+    upload_html = """<html><body><form enctype="multipart/form-data" method="post"><input type="file" name="uploaded"/></form></body></html>"""
+
+    def _fake_get(url, **kwargs):
+        state["probed_urls"].append(url)
+        u = url.rstrip("/")
+        if u == "http://dvwa.test/login.php":
+            return _FakeResp(url, 200, login_html, {"Content-Type": "text/html"})
+        if u == "http://dvwa.test/index.php" or u == "http://dvwa.test":
+            return _FakeResp(url, 200, index_html if state["logged_in"] else login_html, {"Content-Type": "text/html"})
+        if u == "http://dvwa.test/vulnerabilities/upload":
+            return _FakeResp(url, 200, upload_html, {"Content-Type": "text/html"})
+        # Simulate Apache PHP PATH_INFO returning 200 on /login.php/anything if incorrectly probed
+        if "/login.php/" in u:
+            return _FakeResp(url, 200, login_html, {"Content-Type": "text/html"})
+        return _FakeResp(url, 404, "Not Found", {"Content-Type": "text/html"})
+
+    def _fake_post(url, data=None, **kwargs):
+        state["logged_in"] = True
+        return _FakeResp("http://dvwa.test/index.php", 200, index_html, {"Content-Type": "text/html"})
+
+    scanner._session.get = _fake_get
+    scanner._session.head = _fake_get
+    scanner._session.post = _fake_post
+
+    report = scanner.scan("http://dvwa.test/login.php")
+    assert report.auth_summary["authenticated"] is True
+    assert not any("/login.php/" in u for u in state["probed_urls"])
+    assert any("/vulnerabilities/upload/" in ep.url for ep in report.upload_endpoints)
+
+
+def test_static_ui_images_not_mapped_as_active_delivery_false_positive():
+    """Regression test (DVWA pattern): static UI images (/dvwa/images/*.png) on a target
+    missing X-Content-Type-Options: nosniff must NOT be flagged as a HIGH ACTIVE DELIVERY
+    media_serving chain even when an upload form exists on /dvwa/vulnerabilities/upload/.
+    Missing nosniff must be kept as a genuine medium security header gap, while unrelated
+    routes / sandboxed iframes / 403 upload dirs must not fabricate active delivery vectors.
+    """
+    from unittest.mock import MagicMock
+
+    scanner = TargetScanner(
+        ScanOptions(
+            max_depth=2,
+            max_pages=15,
+            probe_common_paths=True,
+            fuzz_directories=False,
+            use_seclists_agent=False,
+            probe_workers=4,
+        )
+    )
+
+    class _FakeResp:
+        def __init__(self, url, status_code=200, text="", headers=None, history=None):
+            self.url = url
+            self.status_code = status_code
+            self._text = text
+            self.content = text.encode("utf-8")
+            self.headers = headers or {}
+            self.history = history or []
+            self.cookies = []
+            self.raw = MagicMock()
+            self.raw.read = MagicMock(return_value=b"")
+            self.raw.headers = None
+
+        @property
+        def text(self):
+            return self._text
+
+    index_html = """<!DOCTYPE html><html><body>
+      <img src="/dvwa/images/login_logo.png" alt="Logo" />
+      <img src="/dvwa/images/RandomStorm.png" alt="Banner" />
+      <img src="/static/img/theme.png" alt="Theme" />
+      <a href="/assets/manual.pdf">Manual</a>
+      <iframe src="/dvwa/help.php" sandbox="allow-scripts"></iframe>
+      <a href="/dvwa/vulnerabilities/upload/">Upload</a>
+      <a href="/dvwa/about.php">About</a>
+    </body></html>"""
+
+    upload_html = """<html><body>
+      <img src="/dvwa/images/spanner.png" alt="Icon" />
+      <form enctype="multipart/form-data" method="POST" action="#">
+        <input type="file" name="uploaded" />
+        <input type="submit" name="Upload" value="Upload" />
+      </form>
+    </body></html>"""
+
+    about_html = """<html><body>
+      <img src="/photo.jpg" alt="Team" />
+      <a href="/download/DVWA_v1.3.pdf">Docs</a>
+    </body></html>"""
+
+    html_hdrs = {"Server": "Apache/2.4.54", "X-Powered-By": "PHP/8.1", "Content-Type": "text/html"}
+    routes = {
+        "http://dvwa.test/dvwa/index.php": (200, index_html, html_hdrs),
+        "http://dvwa.test/dvwa/vulnerabilities/upload": (200, upload_html, html_hdrs),
+        "http://dvwa.test/dvwa/about.php": (200, about_html, html_hdrs),
+        "http://dvwa.test/dvwa/help.php": (200, "<html><body>Help</body></html>", html_hdrs),
+        "http://dvwa.test/dvwa/images/login_logo.png": (200, "PNGDATA", {"Content-Type": "image/png"}),
+        "http://dvwa.test/dvwa/images/spanner.png": (200, "PNGDATA", {"Content-Type": "image/png"}),
+        "http://dvwa.test/uploads": (403, "Forbidden", {"Content-Type": "text/html"}),
+    }
+
+    def _fake_get(url, **kwargs):
+        u = url.rstrip("/")
+        if u in routes:
+            st, body, hdrs = routes[u]
+            return _FakeResp(url, st, body, dict(hdrs))
+        return _FakeResp(url, 404, "Not Found", {"Content-Type": "text/html"})
+
+    scanner._session.get = _fake_get
+    scanner._session.head = _fake_get
+
+    report = scanner.scan("http://dvwa.test/dvwa/index.php")
+
+    # 1. Missing X-Content-Type-Options: nosniff kept as genuine medium header gap
+    nosniff_gap = next((g for g in report.security_gaps if g.header == "x-content-type-options"), None)
+    assert nosniff_gap is not None
+    assert nosniff_gap.severity in ("low", "medium")
+
+    # 2. Static UI images (/dvwa/images/*.png, /static/img/*) must NOT trigger media_serving at all
+    media_eps = [ep for s in report.content_surfaces if s.category == "media_serving" for ep in s.endpoints]
+    assert not any("/dvwa/images/" in ep or "/static/img/" in ep for ep in media_eps), (
+        f"Static UI images falsely mapped into media_serving: {media_eps}"
+    )
+
+    # 3. Uncorrelated assets on /dvwa/about.php (/photo.jpg, /download/DVWA_v1.3.pdf) must NOT be HIGH ACTIVE DELIVERY
+    active_media = [s for s in report.content_surfaces if s.category == "media_serving" and s.exploitability == "active"]
+    assert active_media == [], f"Uncorrelated media falsely marked ACTIVE DELIVERY: {active_media}"
+    active_dl = [s for s in report.content_surfaces if s.category == "download_serve" and s.exploitability == "active"]
+    assert active_dl == [], f"Uncorrelated download/assets falsely marked ACTIVE DELIVERY: {active_dl}"
+
+    # 4. Sandboxed iframe must NOT trigger content_embed
+    assert not any(s.category == "content_embed" for s in report.content_surfaces)
+
+    # 5. Recommendations must not cite /dvwa/images/*.png or fabricate Archive worker on plain PHP upload
+    rec_eps = [ep for r in report.recommendations for ep in r.endpoints]
+    assert not any("/dvwa/images/" in ep for ep in rec_eps)
+    assert not any("archive worker" in r.trigger.lower() for r in report.recommendations)
+
+
+def test_correlated_upload_storage_media_and_nosniff_header_verification():
+    """Verify genuine upload storage (/uploads/*) without nosniff IS active delivery,
+    while /uploads/* served WITH X-Content-Type-Options: nosniff is accurately excluded.
+    """
+    from unittest.mock import MagicMock
+
+    def _run_case(image_headers: dict) -> ScanReport:
+        scanner = TargetScanner(
+            ScanOptions(
+                max_depth=1,
+                max_pages=10,
+                probe_common_paths=True,
+                fuzz_directories=False,
+                use_seclists_agent=False,
+            )
+        )
+
+        class _FakeResp:
+            def __init__(self, url, status_code=200, text="", headers=None):
+                self.url = url
+                self.status_code = status_code
+                self._text = text
+                self.content = text.encode("utf-8")
+                self.headers = headers or {}
+                self.history = []
+                self.cookies = []
+                self.raw = MagicMock()
+                self.raw.read = MagicMock(return_value=b"")
+                self.raw.headers = None
+
+            @property
+            def text(self):
+                return self._text
+
+        page_html = """<html><body>
+          <form method="POST" action="/upload" enctype="multipart/form-data">
+            <input type="file" name="file" accept="image/*" />
+          </form>
+          <img src="/uploads/avatar_1.png" alt="Avatar" />
+        </body></html>"""
+
+        routes = {
+            "http://app.test": (200, page_html, {"Content-Type": "text/html"}),
+            "http://app.test/uploads/avatar_1.png": (200, "PNGDATA", image_headers),
+        }
+
+        def _fake_get(url, **kwargs):
+            u = url.rstrip("/")
+            if u in routes:
+                st, body, hdrs = routes[u]
+                return _FakeResp(url, st, body, dict(hdrs))
+            return _FakeResp(url, 404, "Not Found", {"Content-Type": "text/html"})
+
+        scanner._session.get = _fake_get
+        scanner._session.head = _fake_get
+        return scanner.scan("http://app.test")
+
+    # Without nosniff on /uploads/avatar_1.png -> genuine Active Delivery
+    vuln_report = _run_case({"Content-Type": "image/png"})
+    active_media = [s for s in vuln_report.content_surfaces if s.category == "media_serving" and s.exploitability == "active"]
+    assert len(active_media) == 1
+    assert "http://app.test/uploads/avatar_1.png" in active_media[0].endpoints
+
+    # With X-Content-Type-Options: nosniff on /uploads/avatar_1.png -> mitigated, no media_serving false positive
+    safe_report = _run_case({"Content-Type": "image/png", "X-Content-Type-Options": "nosniff"})
+    assert not any(s.category == "media_serving" for s in safe_report.content_surfaces)
+
+
+
+
+
 
 
 
