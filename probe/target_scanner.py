@@ -30,7 +30,10 @@ Usage (CLI wrapper — see cli.py `scan` command)
 from __future__ import annotations
 
 import json
+import logging
 import re
+import ipaddress
+import socket
 import time
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -39,6 +42,8 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, urljoin, urlparse
 import datetime
+
+logger = logging.getLogger(__name__)
 
 # ── Optional deps (graceful degradation) ──────────────────────────────────────
 try:
@@ -61,6 +66,23 @@ try:
     _BS4_OK = True
 except ImportError:
     _BS4_OK = False
+
+
+class _TargetPolicySession(Session if _REQUESTS_OK else object):
+    """Session wrapper that rejects requests outside the authorized target."""
+
+    def __init__(self, scanner: "TargetScanner") -> None:
+        if _REQUESTS_OK:
+            super().__init__()
+        self._scanner = scanner
+
+    def request(self, method, url, *args, **kwargs):  # type: ignore[no-untyped-def]
+        self._scanner._assert_allowed_url(url)
+        response = super().request(method, url, *args, **kwargs)
+        final_url = getattr(response, "url", None)
+        if final_url:
+            self._scanner._assert_allowed_url(final_url)
+        return response
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -260,6 +282,8 @@ class ScanOptions:
     password:           Optional[str] = None    # optional credential password (never logged/echoed)
     auth_cookies:       Optional[str] = None    # optional Cookie header string (e.g. "PHPSESSID=...; security=low")
     auth_headers:       Optional[dict[str, str]] = None  # optional extra headers (e.g. {"Authorization": "Bearer ..."})
+    authorized_hosts:   Optional[list[str]] = None  # explicit host allowlist; seed host is allowed by default
+    allow_private_networks: bool = True  # local Docker lab mode; disable for untrusted deployments
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -326,6 +350,8 @@ class TargetScanner:
                 "Install it: pip install requests"
             )
         self.opts = options or ScanOptions()
+        self._authorized_hosts: set[str] = set()
+        self._target_host: str = ""
         self._sigs = self._load_signatures()
         self._session = self._build_session()
 
@@ -351,6 +377,7 @@ class TargetScanner:
         """
         t0 = time.monotonic()
         url = url.rstrip("/")
+        self._configure_target_policy(url)
         origin = self._origin(url)
 
         evidence_accumulator: list[TechEvidence]       = []
@@ -1372,7 +1399,7 @@ class TargetScanner:
         return summary, cookie_events
 
     def _build_session(self) -> "Session":
-        s = requests.Session()
+        s = _TargetPolicySession(self)
         retry = Retry(total=2, backoff_factor=0.3, status_forcelist=[500, 502, 503])
         adapter = HTTPAdapter(max_retries=retry)
         s.mount("http://",  adapter)
@@ -1380,6 +1407,59 @@ class TargetScanner:
         s.headers.update({"User-Agent": self.opts.user_agent})
         s.verify = self._get_verify_target()
         return s
+
+    def _configure_target_policy(self, url: str) -> None:
+        """Validate the seed and establish the scan's explicit host boundary."""
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            logger.warning("Rejected recon target with invalid URL: %s", url)
+            raise ValueError("Scan target must be an absolute HTTP or HTTPS URL.")
+        if parsed.username or parsed.password:
+            logger.warning("Rejected recon target containing embedded credentials: %s", url)
+            raise ValueError("Credentials must not be embedded in a scan URL.")
+        host = parsed.hostname.lower().rstrip(".")
+        configured = {
+            value.lower().rstrip(".")
+            for value in (self.opts.authorized_hosts or [])
+            if value and value.strip()
+        }
+        self._authorized_hosts = configured or {host}
+        if host not in self._authorized_hosts:
+            logger.warning("Rejected recon target outside authorized host policy: %s", host)
+            raise ValueError(f"Target host '{host}' is not in the authorized host allowlist.")
+        self._target_host = host
+        logger.info(
+            "Authorized recon target host=%s hosts=%s private_networks=%s",
+            host,
+            sorted(self._authorized_hosts),
+            self.opts.allow_private_networks,
+        )
+        if not self.opts.allow_private_networks:
+            try:
+                addresses = socket.getaddrinfo(
+                    host,
+                    parsed.port or (443 if parsed.scheme == "https" else 80),
+                    type=socket.SOCK_STREAM,
+                )
+            except socket.gaierror as exc:
+                logger.warning("Recon target DNS resolution failed for %s: %s", host, exc)
+                raise ValueError(f"Target DNS resolution failed for '{host}': {exc}") from exc
+            for address in addresses:
+                ip = ipaddress.ip_address(address[4][0])
+                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                    logger.warning("Rejected recon target resolving to restricted address: %s", ip)
+                    raise ValueError(f"Target resolves to restricted address {ip}.")
+
+    def _assert_allowed_url(self, url: str) -> None:
+        """Reject cross-host or non-HTTP requests before they leave the scanner."""
+        parsed = urlparse(str(url))
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if parsed.scheme not in {"http", "https"} or not host:
+            logger.warning("Blocked scanner request with invalid URL: %s", url)
+            raise ValueError("Scanner only permits absolute HTTP or HTTPS URLs.")
+        if self._authorized_hosts and host not in self._authorized_hosts:
+            logger.warning("Blocked scanner cross-host request host=%s allowed=%s", host, sorted(self._authorized_hosts))
+            raise ValueError(f"Cross-host request blocked by target policy: {host}")
 
     def _fetch_page(self, url: str, depth: int = 0) -> PageInfo:
         """Fetch page metadata via GET (no body stored here — _fetch_body for that)."""

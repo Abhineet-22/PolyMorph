@@ -2,7 +2,7 @@
 ## Comprehensive Project Guide & Research Roadmap
 
 **Institution:** School of Cyber Security & Digital Forensics, National Forensic Sciences University (NFSU), Gandhinagar  
-**Academic Context:** Master's Capstone Defense & Technical Guide  
+**Academic Context:** B.Tech. Cybersecurity, Fourth Year — Academic Project & Technical Guide
 <!-- **Project Repository:** `d:\Sem Docs\sem 7 docs\Project\PolyMorph` -->
 
 ---
@@ -34,7 +34,7 @@ flowchart TD
         I --> J["Testbed Harness<br/>(run_tests.py)"]
         J --> K["Tier 1: LAMP Stack<br/>(LFI to RCE)"]
         J --> L["Tier 2: MERN Stack<br/>(MIME Promotion XSS & Zip-Slip)"]
-        J --> M["Tier 3: Cloud-Native S3<br/>(Pre-signed URL Bypass & Worker Differential)"]
+        J --> M["Tier 3: Cloud-Native Lab<br/>(Local S3 Mock & Worker Differential)"]
     end
 
     subgraph DEFENSE["4. Defense & Forensics (Phase 3 & 5)"]
@@ -247,7 +247,7 @@ flowchart TD
     subgraph T3["Tier 3: Cloud-Native Lab (Port 8000/8080/9000)"]
         direction TB
         T3_Req["Request Presigned Token"] --> T3_API["FastAPI /get-upload-url"]
-        T3_API -->|"Returns Signed S3 URL"| T3_PUT["Client PUTs tier3_zipslip.png<br/>DIRECTLY to MinIO S3 (Port 9000)"]
+        T3_API -->|"Returns Boto3-generated URL"| T3_PUT["Client PUTs tier3_zipslip.png<br/>DIRECTLY to local S3-compatible mock (Port 9000)"]
         T3_PUT --> T3_Bypass["PERIMETER VALIDATION BYPASSED<br/>(Backend never touches bytes)"]
         T3_Bypass --> T3_Val["Backend /validate-upload Triggered"]
         T3_Val --> T3_Diff["Dual Consumer Check:<br/>• python-magic: image/png (PASS)<br/>• zipfile: ZIP parsed (PASS)"]
@@ -259,18 +259,19 @@ flowchart TD
     style T3 fill:#0c4a6e,stroke:#0284c7,color:#fff
 ```
 
-### 3.1 Empirical Exploitation Matrix (100% Real Lab Data)
-The automated harness produced the following verification record:
+### 3.1 Historical local harness record
+The following is a local harness record dated 2026-11-18. It is evidence for that run and requires reproduction before being presented as a current result. Tier 3 uses the local S3-compatible mock, which accepts PUT requests without validating AWS SigV4 query signatures.
 
 | Testbed Tier | Technology Stack | Attack Vector Tested | Mechanics | Verification Result | Impact |
 |:---:|:---|:---|:---|:---:|:---:|
 | **Tier 1** | Apache 2.4 + PHP 8.1 | JPEG+PHP Injection | Header valid `exif_imagetype()`, PHP engine executes embedded `<?php` tag | **BYPASS (Confirmed)** | **RCE** (`uid=33(www-data)`) |
 | **Tier 2** | Node.js 18 + Express | PNG+HTML Injection | `file-type` checks magic; missing nosniff promotes to HTML | **BYPASS (Confirmed)** | **Stored XSS** |
 | **Tier 2** | Node.js 18 + Express | PNG+ZIP Differential | Image filter passes; `adm-zip` background worker extracts archive payload | **BYPASS (Confirmed)** | **Parser Differential / Zip-Slip** |
-| **Tier 3** | FastAPI + MinIO S3 | Pre-signed URL Bypass | Client requests signed URL; uploads direct to S3 bypassing FastAPI middleware | **BYPASS (Confirmed)** | **Perimeter Bypass** |
-| **Tier 3** | FastAPI + MinIO S3 | Parser Differential | `python-magic` returns `image/png`; `zipfile.ZipFile` extracts `pwned_tier2.txt` | **BYPASS (Confirmed)** | **Cloud Worker Compromise** |
+| **Tier 3** | FastAPI + local S3-compatible mock | Direct-upload URL path | Client requests a Boto3-generated URL; uploads direct to the mock bypassing FastAPI middleware | **BYPASS (recorded)** | **Direct-upload trust boundary** |
+| **Tier 3** | FastAPI + local S3-compatible mock | Parser Differential | `python-magic` returns `image/png`; `zipfile.ZipFile` extracts the ZIP payload | **BYPASS (recorded)** | **Cloud-worker parser differential** |
 
-*Verified harness log:* `Total Tests: 5 | Bypassed: 5 | Blocked: 0 | Execution Time: 4.8s`
+*Recorded harness log:* `Total Tests: 5 | Bypassed: 5 | Blocked: 0 | Execution Time: 4.8s`  
+*Interpretation:* `BYPASS` means the named lab control was bypassed. It does not by itself prove browser execution, code execution, or production impact.
 
 ---
 
@@ -353,5 +354,5 @@ When presenting this work to your project guide or evaluation committee, structu
 
 1. **The Scientific Problem:** *“We are demonstrating that perimeter file validation using extensions and magic bytes is fundamentally broken because modern distributed architectures parse the exact same file using different consumer models.”*
 2. **Our Innovation:** *“Instead of crafting manual, fragile exploits, PolyMorph establishes formal parsing contracts for file formats, automates offset calculation and checksum preservation, and matches them to discovered vulnerabilities using our passive reconnaissance scanner.”*
-3. **The Empirical Proof:** *“We verified our synthesized polyglots across three independent, containerized testbed tiers (LAMP, MERN, and Cloud-Native S3), achieving a 100% bypass rate across all 5 distinct attack vectors.”*
+3. **The Empirical Record:** *“The dated local harness record contains five control-bypass outcomes across three intentionally vulnerable tiers. These are reproducible laboratory observations, not a 100% production-exploitability claim. Construction, parser acceptance, application acceptance, downstream interpretation, and impact are reported as separate evidence stages.”*
 4. **The Academic Honesty (Defense & Limitations):** *“Polyglots cannot defy physics—formats requiring offset-zero magic bytes cannot be prepended, and active bitmap re-rasterization completely destroys injected slack space. This exact limitation serves as the blueprint for our Phase 3 defensive engine.”*

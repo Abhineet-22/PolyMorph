@@ -7,16 +7,47 @@ class ValidationResult:
     fmt: str
     valid: bool
     detail: str
+    # ``valid`` records the outcome of the selected check.  These fields make
+    # the strength of that outcome explicit for reports and experiments.
+    status: str = "valid"  # valid | invalid | unavailable | skipped
+    method: str = ""
+    evidence: str = "parser"  # parser | heuristic | signature
+    confidence: str = "high"  # high | medium | low | none
 
 class FormatValidator:
     @classmethod
     def validate(cls, data: bytes, fmt: str) -> ValidationResult:
         method = cls._VALIDATORS.get(fmt)
         if method is None:
-            return ValidationResult(fmt=fmt, valid=True,
-                detail="No validator registered for this format — skipped.")
+            return ValidationResult(
+                fmt=fmt,
+                valid=False,
+                detail="No validator registered for this format.",
+                status="unavailable",
+                method="none",
+                evidence="signature",
+                confidence="none",
+            )
         valid, detail = method(data)
-        return ValidationResult(fmt=fmt, valid=valid, detail=detail)
+        method_name = getattr(method, "__name__", "validator")
+        heuristic = method_name in {"_validate_html", "_validate_php"}
+        signature = "magic byte" in detail.lower() or "signature" in detail.lower()
+        evidence = "signature" if signature else ("heuristic" if heuristic else "parser")
+        confidence = "low" if heuristic or signature else "high"
+        status = "valid" if valid else "invalid"
+        if "not installed" in detail.lower() or "unavailable" in detail.lower():
+            status = "unavailable"
+            valid = False
+            confidence = "none"
+        return ValidationResult(
+            fmt=fmt,
+            valid=valid,
+            detail=detail,
+            status=status,
+            method=method_name,
+            evidence=evidence,
+            confidence=confidence,
+        )
 
     @classmethod
     def validate_both(cls, data, fmt_a, fmt_b):
@@ -30,8 +61,8 @@ class FormatValidator:
             return True, f"pypdf: {len(r.pages)} page(s) read successfully."
         except ImportError:
             if data[:4] == b"%PDF" and b"%%EOF" in data:
-                return True, "pypdf not installed — magic byte check passed."
-            return False, "pypdf not installed and magic byte check failed."
+                return False, "pypdf unavailable — signature-only evidence; parser check not run."
+            return False, "pypdf unavailable and signature check failed."
         except Exception as exc:
             return False, f"pypdf: {exc}"
 
@@ -57,7 +88,7 @@ class FormatValidator:
             img.verify()
             return True, f"Pillow: {img.format} verified."
         except ImportError:
-            return True, "Pillow not installed — skipped."
+            return False, "Pillow unavailable — image parser check not run."
         except Exception as exc:
             return False, f"Pillow: {exc}"
 

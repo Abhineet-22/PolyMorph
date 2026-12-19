@@ -40,6 +40,7 @@ class PolyglotResult:
     notes: str = ""
     error: str = ""
     both_valid: bool = False
+    validation_claim: str = "not_run"
 
     def __post_init__(self) -> None:
         if self.data:
@@ -49,6 +50,16 @@ class PolyglotResult:
             self.both_valid = (
                 self.validation_a.valid and self.validation_b.valid
             )
+            evidence = {self.validation_a.evidence, self.validation_b.evidence}
+            statuses = {self.validation_a.status, self.validation_b.status}
+            if "unavailable" in statuses or "skipped" in statuses:
+                self.validation_claim = "incomplete"
+            elif evidence == {"parser"}:
+                self.validation_claim = "dual_parser_verified"
+            elif self.both_valid:
+                self.validation_claim = "mixed_parser_and_heuristic"
+            else:
+                self.validation_claim = "validation_failed"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
